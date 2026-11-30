@@ -77,12 +77,12 @@ stdReduce' config no_inline _ solver simplifier s@(State { curr_expr = CurrExpr 
     , sharing config == NoSharing = return $ evalVarNoSharing s ng i
     | App e1 e2 <- ce = do
         let (r, new_pc, ng') = evalApp s dcpm ng e1 e2
-        (ng'', states) <- reduceNewPC (smt_discard_on_unknown config) solver simplifier ng' new_pc
+        (ng'', states) <- reduceNewPC (smt_discard_on_unknown config) config b solver simplifier ng' new_pc
         return (r, states, ng'')
     | Let b_ e <- ce = return $ evalLet s ng b_ e
     | Case e i t a <- ce = do
         let (r, new_pc, ng') = evalCase s b e i t a
-        (ng'', states) <- getValidStates config no_inline solver simplifier ng' new_pc
+        (ng'', states) <- getValidStates config b no_inline solver simplifier ng' new_pc
         return (r, states, ng'')
     | Cast e c <- ce = return $ evalCast s ng e c
     | Tick t e <- ce = return $ evalTick s ng t e
@@ -93,12 +93,24 @@ stdReduce' config no_inline _ solver simplifier s@(State { curr_expr = CurrExpr 
     | errorRaised s = return (RuleReturn, [s { curr_expr = CurrExpr Return ce }], ng)
     | otherwise = return (RuleReturn, [s { curr_expr = CurrExpr Return ce }], ng)
 stdReduce' config _ symb_func_eval solver simplifier s@(State { curr_expr = CurrExpr Return ce
-                                 , exec_stack = stck })  (Bindings { name_gen = ng })
+                                 , exec_stack = stck })  b@(Bindings { name_gen = ng })
     | errorRaised s
     , Just (AssertFrame is _, stck') <- frstck =
         return (RuleError, [s { exec_stack = stck'
                               , true_assert = True
                               , assert_ids = fmap (\fc -> fc { returns = Prim Error TyBottom }) is }], ng)
+    -- If we got an error while evaluating an unfocused NRPC, then the overall state might still not error
+    -- unless we do force evaluation of that unfocused NRPCs return value. Thus, revert any effects of the error,
+    -- and store `Prim Error` in the return value in the state.
+    | errorRaised s
+    , Just (CurrExprFrame (EnsureEq (Var (Id n _))) ce_frame_ce, stck') <- frstck
+    , Unfocused _ <- focused s =
+            return (RuleError, [s { curr_expr = ce_frame_ce
+                                  , expr_env = E.insert n (Prim Error TyUnknown) $ expr_env s
+                                  , exec_stack = stck'
+                                  , true_assert = False
+                                  , assert_ids = Nothing }], ng)
+
     | Just rs <- symb_func_eval defSymFuncTicks s ng ce = return rs
     | Just (UpdateFrame n, stck') <- frstck = return $ retUpdateFrame s ng n stck'
 
@@ -113,15 +125,15 @@ stdReduce' config _ symb_func_eval solver simplifier s@(State { curr_expr = Curr
     | Just (ApplyFrame e, stck') <- frstck = return $ retApplyFrame s ng ce e stck'
     | Just (AssumeFrame e, stck') <- frstck = do
         let (r, new_pc, ng') = retAssumeFrame s ng ce e stck'
-        (ng'', states) <- reduceNewPC (smt_discard_on_unknown config) solver simplifier ng' new_pc
+        (ng'', states) <- reduceNewPC (smt_discard_on_unknown config) config b solver simplifier ng' new_pc
         return (r, states, ng'')
     | Just (AssertFrame ais e, stck') <- frstck = do
         let (r, new_pc, ng') = retAssertFrame s ng ce ais e stck'
-        (ng'', states) <- reduceNewPC (smt_discard_on_unknown config) solver simplifier ng' new_pc
+        (ng'', states) <- reduceNewPC (smt_discard_on_unknown config) config b solver simplifier ng' new_pc
         return (r, states, ng'')
     | Just (CurrExprFrame act e, stck') <- frstck = do
         let (r, new_pc, ng') = retCurrExpr s ce act e stck' ng
-        (ng'', states) <- reduceNewPC (smt_discard_on_unknown config) solver simplifier ng' new_pc
+        (ng'', states) <- reduceNewPC (smt_discard_on_unknown config) config b solver simplifier ng' new_pc
         return (r, states, ng'')
     | Just (LitTableFrame ltc up, stck') <- frstck =
         retLitTableFrame (smt_discard_on_unknown config) solver simplifier s ng ltc up stck'
@@ -131,14 +143,15 @@ stdReduce' config _ symb_func_eval solver simplifier s@(State { curr_expr = Curr
 
 getValidStates :: (Solver solver, Simplifier simplifier, ASTContainer t Expr)
                => Config
+               -> Bindings
                -> HS.HashSet Name -- ^ No inline
                -> solver
                -> simplifier
                -> NameGen
                -> NewPC t
                -> IO (NameGen, [State t])
-getValidStates config no_inline solver simplifier ng new_pc = do
-    (ng', xs) <- reduceNewPC (smt_discard_on_unknown config) solver simplifier ng new_pc
+getValidStates config b no_inline solver simplifier ng new_pc = do
+    (ng', xs) <- reduceNewPC (smt_discard_on_unknown config) config b solver simplifier ng new_pc
     (ng'', fc_check_res) <- mapAccumM checkFC ng' xs
     return (ng'', catMaybes fc_check_res)
     where
@@ -150,7 +163,7 @@ getValidStates config no_inline solver simplifier ng new_pc = do
               --
               -- TODO: Could this be more efficient? Currently calculates the set of variables involved in the function constraints
               -- every time we do this check
-              let fc_names = HS.fromList . F.toList . varNames $ inlineVarsExcluding no_inline (expr_env s_) (sym_func_constraints s_)
+              let fc_names = symbolicVarsInline no_inline (expr_env s_) (sym_func_constraints s_)
             , null $ fc_names `HS.intersection` new_names = return (ng_, Just s_)
             | solving_sym_func_constraints s_ == InitialRun = do
                 r <- checkFunctionConstraints (log_fc_solver config) solver simplifier no_inline s_ ng_
@@ -294,6 +307,9 @@ evalApp s@(State { expr_env = eenv
                  , tyvar_env = tv_env
                  , type_classes = tc })
         dcpm ng e1 e2
+    | (Var (Id n _)) <- appCenter e1
+    , E.isSymbolic n eenv =
+        (RuleReturnAppSWHNF, newPCEmpty $ s { curr_expr = CurrExpr Return (App e1 e2) }, ng)
     | (Prim Error _) <- appCenter e1 =
         (RuleError, newPCEmpty $ s { curr_expr = CurrExpr Return (App e1 e2) }, ng)
     -- Force evaluation of the expression being quantified over
@@ -1487,6 +1503,12 @@ matchPairs tvnv kv e1 e2 eenv_pc_ee@(eenv, pc, ees)
             False ->
                 Just (eenv, [ExtCond (mkFalse kv) True], [])
 
+    | Var (Id n _) <- appCenter e1
+    , E.isSymbolic n eenv
+    , Lam _ _ _ <- e2 = Just (eenv, pc, [(e1, e2)])
+    | Var (Id n _) <- appCenter e2
+    , E.isSymbolic n eenv
+    , Lam _ _ _ <- e1 = Just (eenv, pc, [(e1, e2)])
     | Lam _ _ _ <- e1
     , Lam _ _ _ <- e2 = Just (eenv, pc, [(e1, e2)])
 
@@ -1508,7 +1530,7 @@ matchPairs tvnv kv e1 e2 eenv_pc_ee@(eenv, pc, ees)
         inline h ns e = modifyChildren (inline h ns) e
 
 addNRPCTick :: NameGen -> Expr -> (Expr, NameGen)
-addNRPCTick ng e | c@(Var _):es <- unApp e =
+addNRPCTick ng e | c@(Var _):es <- unApp $ stripAllTicks e =
     let (c', ng') = nonRedBlockerTick ng c in (mkApp $ c':es, ng')
 addNRPCTick ng e = (e, ng)
 
