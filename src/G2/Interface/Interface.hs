@@ -7,6 +7,8 @@ module G2.Interface.Interface ( MkCurrExpr
                               , IT.SimpleState
                               , TimedOut (..)
                               , GotUnknown (..)
+                              , SolverStats (..)
+                              , SMTResultsCount
                               , doTimeout
                               , maybeDoTimeout
 
@@ -23,6 +25,8 @@ module G2.Interface.Interface ( MkCurrExpr
                               , initRedHaltOrd
                               , initSolver
                               , initSolverInfinite
+                              , emptySolverStats
+                              , mergeSolverStats
                               
                               , initialStateFromFileSimple
                               , initialStateFromFile
@@ -40,9 +44,10 @@ module G2.Interface.Interface ( MkCurrExpr
                               , runG2
                               , Config
                               
-                              , reportTerminationResults) where
+                              , reportTerminationResults
+                              ) where
 
-import GHC hiding (Name, entry, nameModule, Id, Type)
+import GHC hiding (Name, nameModule, Id, Type)
 import GHC.Paths
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,0,2,0)
@@ -218,7 +223,7 @@ initStateFromSimpleState s m_mod useAssert mkCurr _argTys config =
     , path_conds = PC.fromList []
     , non_red_path_conds = empty_nrpc
     
-    , sym_func_constraints = HM.empty
+    , sym_func_constraints = emptyFC
     , solving_sym_func_constraints = InitialRun
     , fc_state_type = PostCall
 
@@ -247,7 +252,7 @@ initStateFromSimpleState s m_mod useAssert mkCurr _argTys config =
 
     , reached_fc_ticks = []
     , log_path = []
-    }
+    , reach_table = HM.empty }
     , Bindings {
       fixed_inputs = f_i
     , arb_value_gen = arbValueInit
@@ -319,12 +324,7 @@ initCheckReaches s@(State { expr_env = eenv
                           , tyvar_env = tvnv}) m_mod reaches =
     s {expr_env = checkReaches tvnv eenv kv reaches m_mod }
 
-type RHOStack m t = SM.StateT (ApproxPrevs t)
-                        (SM.StateT LengthNTrack
-                            (SM.StateT PrettyGuide
-                                (SM.StateT ErrorMemoTable
-                                    (SM.StateT HpcTracker
-                                        (SM.StateT HPCMemoTable m)))))
+type RHOStack m t = SM.StateT (ReducerState t) m
 
 -- Todo: implement this in a way that doesn't trigger the orphan rule
 {-# SPECIALIZE runReducer :: Ord b =>
@@ -337,6 +337,11 @@ type RHOStack m t = SM.StateT (ApproxPrevs t)
                           -> Bindings
                           -> (RHOStack IO ()) (Processed (ExecRes ()) (State ()), Bindings)
     #-}
+
+fileNamer :: State t -> FilePath
+fileNamer s = case fc_state_type s of
+                    PostCall -> "state" ++ show (length $ rules s)
+                    FuncArg -> "state_fa" ++ show (length $ rules s)
 
 {-# SPECIALIZE 
     initRedHaltOrd :: (Solver solver, Simplifier simplifier) =>
@@ -371,7 +376,7 @@ initRedHaltOrd s mod_name solver simplifier config exec_func_names no_nrpc_names
     time_logger <- acceptTimeLogger
     (time_halter, io_timed_out) <- stdTimerHalter (fromInteger . toInteger $ timeLimit config) (min_found config)
 
-    m_logger <- fmap SomeReducer <$> getLimLogger config defPrettyTrack
+    m_logger <- fmap SomeReducer <$> getLimLogger' fileNamer config defPrettyTrack
 
     on_acc_hpc_red <- onAcceptHpcReducer s mod_name
 
@@ -381,7 +386,7 @@ initRedHaltOrd s mod_name solver simplifier config exec_func_names no_nrpc_names
                          $ expr_env s
 
     (func_constraint_res, func_const_time) <- solveFuncConstraintsReducer config solver simplifier approx_no_inline
-    let func_constraint_res' = liftSomeReducer . liftSomeReducer . liftSomeReducer . liftSomeReducer . liftSomeReducer . liftSomeReducer . SomeReducer $ func_constraint_res
+    let func_constraint_res' = SomeReducer $ func_constraint_res
 
     let state_name = Name "state" Nothing 0 Nothing
                          
@@ -395,23 +400,26 @@ initRedHaltOrd s mod_name solver simplifier config exec_func_names no_nrpc_names
                         False -> strict_red f
 
         nrpc_lib_red f = case lib_nrpc config of
-                                Nrpc -> liftSomeReducer
-                                            (SomeReducer (nonRedLibFuncsReducer
+                                Nrpc -> (SomeReducer (nonRedLibFuncsReducer
                                                                         exec_func_names
                                                                         no_nrpc_names
                                                                         config
-                                                        ) .== Finished .--> hpc_red f)
-                                NoNrpc -> liftSomeReducer (hpc_red f)
+                                                     ) .== Finished .--> hpc_red f)
+                                NoNrpc -> (hpc_red f)
 
         nrpc_higher_red f = case symbolic_func_nrpc config of
                                 Nrpc -> SomeReducer (nonRedHigherOrderReducer config approx_no_inline) .== Finished .--> nrpc_lib_red f
                                 NoNrpc -> nrpc_lib_red f
+
+        nrpc_paths_red f = case paths_nrpc config of
+                                Nrpc -> SomeReducer (nonRedPathsReducer solver config) .== Finished .--> nrpc_higher_red f
+                                NoNrpc -> nrpc_higher_red f
         
-        func_const_red f = liftSomeReducer $ case higherOrderSolver config of
+        func_const_red f = case higherOrderSolver config of
                                 SymConstraints -> SomeReducer (limitSolvingFuncConstraintPieces $ fc_arg_step_limit config) .~>
                                     (SomeReducer (addFuncConstraintReducer solver simplifier approx_no_inline config) .== Finished
-                                                                                        .--> nrpc_higher_red f)
-                                _ -> nrpc_higher_red f
+                                                                                        .--> nrpc_paths_red f)
+                                _ -> nrpc_paths_red f
 
         accept_time_red f = case accept_times config of
                                 True -> SomeReducer time_logger .~> func_const_red f
@@ -422,8 +430,8 @@ initRedHaltOrd s mod_name solver simplifier config exec_func_names no_nrpc_names
                                 False -> accept_time_red f
 
         logger_std_red f = case m_logger of
-                            Just logger -> liftSomeReducer $ liftSomeReducer (logger .~> num_steps_red f)
-                            Nothing -> liftSomeReducer $ liftSomeReducer (num_steps_red f)
+                            Just logger -> logger .~> num_steps_red f
+                            Nothing -> num_steps_red f
 
         nrpc_approx_red f = case approx_nrpc config of
                                 Nrpc -> let nrpc_approx = nrpcApproxReducer approx_no_inline no_nrpc_names config in
@@ -440,7 +448,7 @@ initRedHaltOrd s mod_name solver simplifier config exec_func_names no_nrpc_names
                             False -> SomeHalter halter
         
         halter_hpc_discard = case hpc_discard_strat config of
-                                    True -> SomeHalter (liftHalter . liftHalter . liftHalter . liftHalter . liftHalter $ noNewHPCHalter mod_name) .<~> halter_step
+                                    True -> SomeHalter (noNewHPCHalter mod_name) .<~> halter_step
                                     False -> halter_step
 
         halter_approx_discard = case approx_discard config of
@@ -458,10 +466,10 @@ initRedHaltOrd s mod_name solver simplifier config exec_func_names no_nrpc_names
                                         SomeHalter (sumAdtHeightHalter lim) .<~> max_halter_height
                                     Nothing -> max_halter_height
 
-        halter_func_arg = SomeHalter (liftHalter . liftHalter . liftHalter $ funcArgReachesErrorHalter) .<~> sum_halter_height
+        halter_func_arg = SomeHalter funcArgReachesErrorHalter .<~> sum_halter_height
 
         orderer = case search_strat config of
-                        Subpath -> SomeOrderer . liftOrderer $ lengthNSubpathOrderer (subpath_length config)
+                        Subpath -> SomeOrderer $ lengthNSubpathOrderer (subpath_length config)
                         ADTHeightOrd -> SomeOrderer $ sumAdtHeightOrderer 0
                         Iterative -> SomeOrderer pickLeastUsedOrderer
 
@@ -495,26 +503,46 @@ initRedHaltOrd s mod_name solver simplifier config exec_func_names no_nrpc_names
                 , orderer
                 , io_timed_out
                 , func_const_time)
+            Uninterpreted ->
+                ( nrpc_approx_red retReplaceSymbFuncUninterp .== Finished .--> taggerRed state_name :== Finished
+                            .--> (SomeReducer nonRedPCRed .== Finished .--> func_constraint_res')
+                , SomeHalter (discardIfAcceptedTagHalter True state_name) .<~> halter_func_arg
+                , orderer
+                , io_timed_out
+                , func_const_time)
+
+data SolverStats = SolverStats { solver_time :: Maybe SolverTime
+                               , result_count :: Maybe SMTResultsCount }
+
+data IOSolverStats = IOSolverStats { io_solver_time :: Maybe (IORef SolverTime)
+                                   , io_result_count :: Maybe (IORef SMTResultsCount) }
 
 initSolver :: Config -> IO SomeSolver
-initSolver = initSolver' arbValue
+initSolver config = initSolver' arbValue config >>= return . fst
+
+initSolverGettingStats :: Config -> IO (SomeSolver, IOSolverStats)
+initSolverGettingStats = initSolver' arbValue
 
 initSolverInfinite :: Config -> IO SomeSolver
-initSolverInfinite = initSolver' arbValueInfinite
+initSolverInfinite config = initSolver' arbValueInfinite config >>= return . fst
 
-initSolver' :: ArbValueFunc -> Config -> IO SomeSolver
+initSolver' :: ArbValueFunc -> Config -> IO (SomeSolver, IOSolverStats)
 initSolver' avf config = do
-    SomeSMTSolver con <- getSMTAV avf config
+    SomeSolver con <- getSMT avf config
     let adt_num = ADTNumericalSolver avf con
     some_adt_solver <- case print_num_solver_calls config of
             True -> return . SomeSolver =<< callsSolver "SMT" adt_num
             False -> return $ SomeSolver adt_num
-    some_adt_solver' <- case time_solving config of
-            True -> timeSomeSolver "SMT" some_adt_solver
-            False -> return some_adt_solver
-    some_adt_solver'' <- case print_solver_sol_counts config of
-                                True -> countResultsSomeSolver some_adt_solver'
-                                False -> return some_adt_solver'
+    (some_adt_solver', m_smt_time_tr) <- case time_solving config of
+                                            True -> do
+                                                        (ts, smt_time_tr) <- timeSomeSolver "SMT" some_adt_solver
+                                                        return (ts, Just smt_time_tr)
+                                            False -> return (some_adt_solver, Nothing)
+    (some_adt_solver'', m_smt_res_count) <- case print_solver_sol_counts config of
+                                                True -> do
+                                                    (cr, smt_res_c) <- countResultsSomeSolver some_adt_solver'
+                                                    return (cr, Just smt_res_c)
+                                                False -> return (some_adt_solver', Nothing)
 
     let quant_solver = case quantified_smt_strings config of
                             UseQuantifiers -> some_adt_solver''
@@ -533,13 +561,24 @@ initSolver' avf config = do
                                  :?> EqualitySolver
                                  :?> adt_solver)
 
-    con'' <- case time_solving config of
+    (con'', _) <- case time_solving config of
                 True -> timeSomeSolver "General" con'
-                False -> return con'
+                False -> return (con', error "initSolver': accessing unused IORef")
 
-    case print_num_solver_calls config of
-                True -> callsSomeSolver "General" con''
-                False -> return con''
+    con''' <- case print_num_solver_calls config of
+                        True -> callsSomeSolver "General" con''
+                        False -> return con''
+    let solver_stats = IOSolverStats { io_solver_time = m_smt_time_tr
+                                     , io_result_count = m_smt_res_count }
+
+    return (con''', solver_stats)
+
+emptySolverStats :: SolverStats
+emptySolverStats = SolverStats { solver_time = Nothing, result_count = Nothing }
+
+mergeSolverStats :: SolverStats -> SolverStats -> SolverStats
+mergeSolverStats stats1 stats2 = SolverStats { solver_time = liftM2 mergeSolverTime (solver_time stats1) (solver_time stats2)
+                                             , result_count = liftM2 mergeResultCount (result_count stats1) (result_count stats2) }
 
 initSimplifier :: Config -> SomeSimplifier
 initSimplifier config =
@@ -547,14 +586,17 @@ initSimplifier config =
         const_lit_simp = case smt_strings config == UseSMTStrings || useSMTSeqs (smt_prim_lists config) of
                             True -> SomeSimplifier (LitConc :>> ConstSimplifier)
                             False -> SomeSimplifier ConstSimplifier
-        rest_simp = FloatSimplifier :>> ArithSimplifier
-                    :>> BoolSimplifier :>> StringSimplifier
-        base_simp = SomeSimplifier (rest_simp :>> EqualitySimplifier) .>> const_lit_simp
-        lam_simp = SomeSimplifier (HigherOrderSimplifier :>> LamVarSimplifier :>> rest_simp) .>> const_lit_simp
+        rest_simp = FloatSimplifier :>> ArithSimplifier :>> BoolSimplifier
+        rest_string_simp = case smt_list_simplifier config of 
+                                True -> SomeSimplifier $ rest_simp :>> StringSimplifier
+                                False -> SomeSimplifier rest_simp
+        base_simp = rest_string_simp .>> SomeSimplifier EqualitySimplifier .>> const_lit_simp
+        lam_simp = SomeSimplifier (HigherOrderSimplifier :>> LamVarSimplifier) .>> rest_string_simp .>> const_lit_simp
     in
-    case using_smt_lams config of
-        UseSMTLams -> lam_simp
-        NoSMTLams -> base_simp
+    case using_smt_lams config == UseSMTLams of
+        True | smt_list_simplifier config -> lam_simp
+             | otherwise -> rest_string_simp .>> const_lit_simp
+        False -> base_simp
 
 mkTypeEnv :: HM.HashMap Name AlgDataTy -> TypeEnv
 mkTypeEnv = id
@@ -634,15 +676,15 @@ runG2FromFile :: [FilePath]
               -> StartFunc
               -> TranslationConfig
               -> Config
-              -> IO ([ExecRes ()], State (), Bindings, TimedOut, TimeInFC, Id, S.HashSet (Maybe T.Text))
+              -> IO ([ExecRes ()], State (), Bindings, TimedOut, TimeInFC, Id, S.HashSet (Maybe T.Text), SolverStats)
 runG2FromFile proj src gflags m_assume m_assert m_reach def_assert f transConfig config = do
     (init_state, entry_f, bindings, mb_modname) <- initialStateFromFile  proj src
                                     m_reach def_assert f (mkCurrExpr TV.empty m_assume m_assert) (mkArgTys config TV.empty)
                                     transConfig config
 
-    (er, _, b, to, time_fc) <- runG2WithConfig proj src entry_f f gflags mb_modname init_state config bindings
+    (er, _, b, to, time_fc, stats) <- runG2WithConfig proj src entry_f f gflags mb_modname init_state config bindings
 
-    return (er, init_state, b, to, time_fc, entry_f, S.fromList mb_modname)
+    return (er, init_state, b, to, time_fc, entry_f, S.fromList mb_modname, stats)
 
 runG2WithConfig :: [FilePath]-> [FilePath] -> Id -> StartFunc -> [GeneralFlag] -> [Maybe T.Text] -> State () -> Config -> Bindings
                 -> IO ( [ExecRes ()]
@@ -650,9 +692,10 @@ runG2WithConfig :: [FilePath]-> [FilePath] -> Id -> StartFunc -> [GeneralFlag] -
                       , Bindings
                       , TimedOut -- ^ Did any states timeout?
                       , TimeInFC -- ^ Time spent in FunctionConstraintSolver
+                      , SolverStats
                       )
 runG2WithConfig proj src entry_f f gflags mb_modname state config bindings = do
-    SomeSolver solver <- initSolver config
+    (SomeSolver solver, io_stats) <- initSolverGettingStats config
     SomeSimplifier simplifier <- return $ initSimplifier config
     let (state', bindings') = runG2Pre emptyMemConfig state bindings
         all_mod_set = S.fromList mb_modname
@@ -672,39 +715,26 @@ runG2WithConfig proj src entry_f f gflags mb_modname state config bindings = do
     
     analysis4 <- if print_up_to_height config then do l <- allOfHeightTerminated config (idName entry_f) state'; return [l] else return noAnalysis
 
-    let analysis2 = if states_at_step config then [\s p xs -> SM.lift .  SM.lift . SM.lift . SM.lift . SM.lift . SM.lift  $ logStatesAtStep s p xs] else noAnalysis
-        analysis3 = if print_num_red_rules config then [\s p xs -> SM.lift . SM.lift . SM.lift . SM.lift . SM.lift . SM.lift . SM.lift $ logRedRuleNum s p xs] else noAnalysis
+    let analysis2 = if states_at_step config then [\s p xs -> SM.lift . SM.lift  $ logStatesAtStep s p xs] else noAnalysis
+        analysis3 = if print_num_red_rules config then [\s p xs -> SM.lift . SM.lift . SM.lift $ logRedRuleNum s p xs] else noAnalysis
         analysis = analysis1 ++ analysis2 ++ analysis3 ++ analysis4
 
-    let pretty_guide = if showType config == Lax 
+    let pg = if showType config == Lax 
                             then (mkPrettyGuide ())
                             else setTypePrinting AggressiveTypes (mkPrettyGuide ())
-        pretty_guide' = setLogTypeClasses (log_typeclasses config) 
-                      $ setLogInternalName (log_internal_names config) pretty_guide
+        pg' = setLogTypeClasses (log_typeclasses config) 
+            $ setLogInternalName (log_internal_names config) pg
+        
+        red_state = initReducerState hpc_t pg'
 
     (in_out, got_unknown, bindings'', timed_out, fc_time) <- case null analysis of
         True -> do
             rho <- initRedHaltOrd state' all_mod_set solver simplifier config (S.fromList executable_funcs) (S.fromList non_rec_funcs)
             case rho of
                 (red, hal, ord, to, fc_time) ->
-                        SM.evalStateT (
                             SM.evalStateT
-                                (SM.evalStateT
-                                    (SM.evalStateT
-                                        (SM.evalStateT
-                                            (SM.evalStateT
-                                                    (addTimedOutAndFCTime to fc_time $ runG2WithValidate proj src all_mod_set (T.unpack f) entry_f gflags red hal ord [] solver simplifier state' config bindings')
-                                                emptyApproxPrevs
-                                            )
-                                            lnt
-                                        )
-                                        pretty_guide'
-                                    )
-                                HM.empty
-                                )
-                                hpc_t
-                            )
-                            HM.empty
+                                (addTimedOutAndFCTime to fc_time $ runG2WithValidate proj src all_mod_set (T.unpack f) entry_f gflags red hal ord [] solver simplifier state' config bindings')
+                            red_state
         False -> do
             rho <- initRedHaltOrd state' all_mod_set solver simplifier config (S.fromList executable_funcs) (S.fromList non_rec_funcs)
             case rho of
@@ -713,20 +743,8 @@ runG2WithConfig proj src entry_f f gflags mb_modname state config bindings = do
                             SM.evalStateT (
                                 SM.evalStateT (
                                     SM.evalStateT
-                                        (SM.evalStateT
-                                            (SM.evalStateT
-                                                (SM.evalStateT
-                                                    (SM.evalStateT
-                                                            (addTimedOutAndFCTime to fc_time $ runG2WithValidate proj src all_mod_set (T.unpack f) entry_f gflags red hal ord analysis solver simplifier state' config bindings')
-                                                        emptyApproxPrevs
-                                                    )
-                                                    lnt
-                                                )
-                                                pretty_guide'
-                                            )
-                                            HM.empty
-                                        )
-                                        hpc_t
+                                        (addTimedOutAndFCTime to fc_time $ runG2WithValidate proj src all_mod_set (T.unpack f) entry_f gflags red hal ord analysis solver simplifier state' config bindings')
+                                        red_state
                                     )
                                     HM.empty
                                 )
@@ -737,7 +755,12 @@ runG2WithConfig proj src entry_f f gflags mb_modname state config bindings = do
 
     close solver
 
-    return (in_out, got_unknown, bindings'', timed_out, fc_time)
+    solve_time <- maybe (return Nothing) (return . Just <=< readIORef) $ io_solver_time io_stats
+    res_count <- maybe (return Nothing) (return . Just <=< readIORef) $ io_result_count io_stats
+    let stats = SolverStats { solver_time = solve_time
+                            , result_count = res_count }
+
+    return (in_out, got_unknown, bindings'', timed_out, fc_time, stats)
 
 addTimedOutAndFCTime :: MonadIO m => IORef TimedOut -> IORef TimeInFC -> m (a, b, c) -> m (a, b, c, TimedOut, TimeInFC)
 addTimedOutAndFCTime to fc_time m = do
@@ -842,14 +865,14 @@ runG2WithValidate :: ( MonadIO m
                -> Config
                -> Bindings
                -> m ([ExecRes t], GotUnknown, Bindings)
-runG2WithValidate proj src modN entry entry_id gflags red hal ord analyze solver simplifier state config bindings =
+runG2WithValidate proj src modN entry_f entry_id gflags red hal ord analyze solver simplifier state config bindings =
     runGhcT (Just libdir) (case (red, hal, ord) of
         (SomeReducer red', SomeHalter hal', SomeOrderer ord') -> do
             when (validate config) (loadSession proj src modN gflags)
             --runG2 red' hal' ord' analyze solver simplifier state bindings
             let liftGhcT3 f x y z = liftGhcT (f x y z) 
                 analyze' = map liftGhcT3 analyze
-            runExecution (liftReducerGhcT red') (liftHalterGhcT hal') (liftOrdererGhcT ord') (runG2SolvingValidate modN entry entry_id config solver simplifier) analyze' state bindings)
+            runExecution (liftReducerGhcT red') (liftHalterGhcT hal') (liftOrdererGhcT ord') (runG2SolvingValidate modN entry_f entry_id config solver simplifier) analyze' state bindings)
 
 runG2Pre :: ( Named t
             , ASTContainer t Expr
@@ -881,12 +904,13 @@ runG2SolvingResult :: ( Named t
                    -> IO (Result (ExecRes t, NameGen) () ())
 runG2SolvingResult solver simplifier bindings s@(State { tyvar_env = tv_env })
     | true_assert s = do
-        r <- solve solver s bindings (E.symbolicIds . expr_env $ s) (path_conds s)
+        let s' = addFCToExprEnv s
+        r <- solve solver s' bindings (E.symbolicIds . expr_env $ s') (path_conds s')
         case r of
             SAT (SatRes m tv_env' ng') -> do
-                let s' = s { tyvar_env = tv_env `TV.union` tv_env' }
-                    m' = reverseSimplification simplifier s' bindings m
-                return . SAT $ (runG2SubstModel m' s' bindings, ng')
+                let s'' = s' { tyvar_env = tv_env `TV.union` tv_env' }
+                    m' = reverseSimplification simplifier s'' bindings m
+                return . SAT $ (runG2SubstModel m' s'' bindings, ng')
             UNSAT _ -> return $ UNSAT ()
             Unknown reason _ -> return $ Unknown reason ()
 

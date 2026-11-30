@@ -43,7 +43,9 @@ module G2.Config.Config ( Mode (..)
                         , baseDef
                         , baseSimple) where
 
+import G2.Data.Utils
 import Data.Char
+import Data.Either
 import Data.List as L
 import qualified Data.Map as M
 import Options.Applicative
@@ -74,7 +76,8 @@ data SearchStrategy = Iterative | Subpath | ADTHeightOrd deriving (Eq, Show, Rea
 data HigherOrderSolver = AllFuncs
                        | SingleFunc
                        | SymbolicFunc
-                       | SymConstraints deriving (Eq, Show, Read)
+                       | SymConstraints
+                       | Uninterpreted deriving (Eq, Show, Read)
 
 data FpHandling = RealFP | RationalFP deriving (Eq, Show, Read)
 
@@ -150,7 +153,7 @@ data Config = Config {
     , subpath_length :: Int -- ^ When using subpath search strategy, the length of the subpaths.
     , fp_handling :: FpHandling -- ^ Whether to use real floating point values or rationals
     , print_encode_float :: Bool -- ^ Whether to print floating point numbers directly or via encodeFloat
-    , smt :: SMTSolver -- ^ Sets the SMT solver to solve constraints with
+    , smt :: [SMTSolver] -- ^ Sets the SMT solver to solve constraints with
     , smt_timeout :: Int -- ^ Sets the timeout (in seconds) for the SMT solver
     , smt_path :: Maybe FilePath -- ^ Location of SMT solver
     , smt_discard_on_unknown :: DiscardUnknownStates -- ^ Discard a state when the SMT solver returns unknown
@@ -159,6 +162,7 @@ data Config = Config {
     , quantified_smt_strings :: SMTQuantifiers -- ^ Sets how quantifiers should be used in SMT functions
     , using_smt_lams :: UseSMTLams -- ^ Sets whether SMT Lambda expressions should be used (Z3 only)
     , smt_prim_lists :: UseSMTSeq -- ^ Sets whether the SMT solver should be used to solve lists containing primitive type wrappers (Int, Float, etc.)
+    , smt_list_simplifier :: Bool -- ^ Apply the string SMT formula simplifiers
     , smt_tuples :: UseSMTDC -- ^ Sets whether the SMT solver should be used to solve tuples
     , smt_adt :: [T.Text] -- ^ Comma separated list of algebraic datatypes to reason about via SMT solver
 
@@ -199,9 +203,11 @@ data Config = Config {
     , lib_nrpc :: NonRedPathCons -- ^ Whether to use NRPCs for library functions or not
     , approx_nrpc :: NonRedPathCons -- ^ Use approximation and NRPCs to avoid repeated exploration of equivalent function calls
     , symbolic_func_nrpc :: NonRedPathCons -- ^ Whether to use NRPCs for symbolic functions or not
+    , paths_nrpc :: NonRedPathCons -- ^ Whether to use NRPCs for case statements or not
     , gen_func_arg_states :: Bool -- ^ Whether to generate function argument states
     , print_num_nrpc :: Bool -- ^ Output the number of NRPCs for each accepted state
     , print_num_post_call_func_arg :: Bool -- ^ Output the number of post call and function argument states
+    , print_paths :: Bool
 }
 
 mkConfig :: String -> Parser Config
@@ -294,6 +300,7 @@ mkConfig homedir = Config Regular
                                           <> help "Either `-` to indicate that quantifiers should be used in SMT formulas, or a depth to unroll quantifiers to")
     <*> flag NoSMTLams UseSMTLams (long "smt-lams" <> help "Use map and fold with lambdas to model functions in the SMT solver (Z3 only)")
     <*> flag NoSMTSeq (UseSMTSeq True True) (long "smt-lists" <> help "Sets whether the SMT solver should be used to solve list constraints for primitive types")
+    <*> flag True False (long "no-string-simplifier" <> help "Disable the string SMT formula simplifiers")
     <*> flag NoSMTDC UseSMTDC (long "smt-tuples" <> help "Sets whether the SMT solver should be used to solve tuples")
     <*> mkSMTADT
 
@@ -360,9 +367,11 @@ mkConfig homedir = Config Regular
     <*> flag NoNrpc Nrpc (long "lib-nrpc" <> help "execute with non reduced path constraints")
     <*> flag NoNrpc Nrpc (long "approx-nrpc" <> help "Use approximation and NRPCs to avoid repeated exploration of equivalent function calls")
     <*> flag NoNrpc Nrpc (long "higher-nrpc" <> help "use NRPCs to delay execution of library functions")
+    <*> flag NoNrpc Nrpc (long "paths-nrpc" <> help "use NRPCs to delay execution of case statements that branches more than threshold")
     <*> flag True False (long "no-func-arg-states" <> help "disable function argument states")
     <*> flag False True (long "print-num-nrpc" <> help "output the number of NRPCs for each accepted state")
     <*> flag False True (long "print-num-higher-states" <> help "output the number of post call and function argument states (from higher order coverage checking)")
+    <*> flag False True (long "print-paths" <> help "output the number of paths an expression can have)")
 
 mkBaseInclude :: String -> Parser [IncludePath]
 mkBaseInclude homedir =
@@ -425,6 +434,7 @@ mkHigherOrder =
                                     "single" -> Right SingleFunc
                                     "symbolic" -> Right SymbolicFunc
                                     "sym-constraints" -> Right SymConstraints
+                                    "uninterpreted" -> Right Uninterpreted
                                     _ -> Left "Unsupported higher order function handling"))
             ( long "higher-order"
             <> metavar "HANDLING"
@@ -443,18 +453,28 @@ mkSMTADT =
             <> value []
             <> help "comma separated list of algebraic datatypes to reason about via SMT solver")
 
-mkSMTSolver :: Parser SMTSolver
+mkSMTSolver :: Parser [SMTSolver]
 mkSMTSolver =
-    option (eitherReader (\s -> case s of
-                                    "z3" -> Right ConZ3
-                                    "z3str3" -> Right ConZ3Str3
-                                    "cvc5" -> Right ConCVC5
-                                    "ostrich" -> Right ConOstrich
-                                    _ -> Left "Unsupported SMT solver"))
+    option (eitherReader mkSMTSolver')
             ( long "smt"
             <> metavar "SMT-SOLVER"
-            <> value ConZ3
+            <> value [ConZ3]
             <> help "z3, z3str3, cvc5, or ostrich, to select the solver to use")
+
+mkSMTSolver' :: String -> Either String [SMTSolver]
+mkSMTSolver' inp =
+    let
+        xs = splitOn ',' inp
+        solvers = map (\s -> case s of
+                                "z3" -> Right ConZ3
+                                "z3str3" -> Right ConZ3Str3
+                                "cvc5" -> Right ConCVC5
+                                "ostrich" -> Right ConOstrich
+                                _ -> Left ()) xs
+    in
+    case all isRight solvers of
+        True -> Right $ rights solvers
+        False -> Left "Unsupported SMT solver"
 
 mkSearchStrategy :: Parser SearchStrategy
 mkSearchStrategy =
@@ -507,7 +527,7 @@ mkConfigDirect homedir as m = Config {
     , subpath_length = 4
     , fp_handling = RealFP
     , print_encode_float = False
-    , smt = strArg "smt" as m smtSolverArg ConZ3
+    , smt = strArg "smt" as m smtSolverArg [ConZ3]
     , smt_timeout = 10
     , smt_path = Nothing
     , smt_discard_on_unknown = KeepUnknown
@@ -516,6 +536,7 @@ mkConfigDirect homedir as m = Config {
     , quantified_smt_strings = UnrollQuant 10
     , using_smt_lams = NoSMTLams
     , smt_prim_lists = NoSMTSeq
+    , smt_list_simplifier = True
     , smt_tuples = NoSMTDC
     , smt_adt = []
 
@@ -556,9 +577,11 @@ mkConfigDirect homedir as m = Config {
     , lib_nrpc = NoNrpc
     , approx_nrpc = NoNrpc
     , symbolic_func_nrpc = NoNrpc
+    , paths_nrpc = NoNrpc
     , gen_func_arg_states = True
     , print_num_nrpc = False
     , print_num_post_call_func_arg = False
+    , print_paths = False
 }
 
 baseIncludeDef :: FilePath -> [FilePath]
@@ -583,12 +606,12 @@ extraDefaultIncludePaths :: FilePath -> [FilePath]
 extraDefaultIncludePaths root =
     [ root ++ "/.g2/G2Stubs/src/" ] 
 
-smtSolverArg :: String -> SMTSolver
+smtSolverArg :: String -> [SMTSolver]
 smtSolverArg = smtSolverArg' . map toLower
 
-smtSolverArg' :: String -> SMTSolver
-smtSolverArg' "z3" = ConZ3
-smtSolverArg' "cvc5" = ConCVC5
+smtSolverArg' :: String -> [SMTSolver]
+smtSolverArg' "z3" = [ConZ3]
+smtSolverArg' "cvc5" = [ConCVC5]
 smtSolverArg' _ = error "Unrecognized SMT solver."
 
 higherOrderSolArg :: String -> HigherOrderSolver

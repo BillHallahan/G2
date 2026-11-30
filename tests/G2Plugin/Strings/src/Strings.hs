@@ -2,6 +2,9 @@ module Strings where
 
 import G2.Plugin
 
+{-# ANN module ("--smt-lists --smt-strings")
+    #-}
+
 {-# ANN f (SMTEquivIs "f2" )
     #-}
 f :: [Int] -> [Int]
@@ -55,6 +58,15 @@ addOneAll (x:xs) = x + 1:addOneAll xs
 smtAddOneAll :: [Int] -> [Int]
 smtAddOneAll = smtMap (\x -> x + 1)
 
+{-# ANN addOneAllCVC5 (SMTEquivIsWithConfig "smtAddOneAllCVC5" "--smt cvc5")
+    #-}
+addOneAllCVC5 :: [Int] -> [Int]
+addOneAllCVC5 [] = []
+addOneAllCVC5 (x:xs) = x + 1:addOneAllCVC5 xs
+
+smtAddOneAllCVC5 :: [Int] -> [Int]
+smtAddOneAllCVC5 = smtMap (\x -> x + 1)
+
 {-# ANN addTwoAll (SMTEquivIs "smtAddTwoAll") #-}
 addTwoAll :: [Int] -> [Int]
 addTwoAll [] = []
@@ -78,6 +90,15 @@ sumList2 (x:xs) = x + sumList xs
 
 smtSumList2 :: [Int] -> Int
 smtSumList2 xs = smtFoldLeft (\x y -> y + x) 0 xs
+
+{-# ANN sumListCVC5 (SMTEquivIsWithConfig "smtSumListCVC5" "--smt cvc5")
+    #-}
+sumListCVC5 :: [Int] -> Int
+sumListCVC5 [] = 0
+sumListCVC5 (x:xs) = x + sumList xs
+
+smtSumListCVC5 :: [Int] -> Int
+smtSumListCVC5 xs = smtFoldLeft (\x y -> x + y) 0 xs
 
 {-
 {-# ANN sumListInit9 (SMTEquivIsWithConfig "smtSumListInit9" "") #-}
@@ -177,13 +198,22 @@ smtMyIntersperseApp1 _ [] = [1]
 smtMyIntersperseApp1 _ [x] = [1, x]
 smtMyIntersperseApp1 x (i:ys) = smtFoldLeft (\acc y -> acc $++ ([x] $++ [y])) [1, i] ys
 
-{-# ANN myRev (SMTEquivIsWithConfig "smtMyRev" "") #-}
+{-# ANN myRev (SMTEquivIsWithConfig "smtMyRev" "--smt cvc5,z3")
+    #-}
 myRev :: [Int] -> [Int]
 myRev [] = []
 myRev (y:ys) = myRev ys ++ [y]
 
 smtMyRev :: [Int] -> [Int]
 smtMyRev ys = smtFoldLeft (\acc y -> y:acc) [] ys
+
+{-# ANN myRev2 (SMTEquivIs "smtMyRev2") #-}
+myRev2 :: [Int] -> [Int]
+myRev2 [] = []
+myRev2 (y:ys) = myRev2 ys ++ [y]
+
+smtMyRev2 :: [Int] -> [Int]
+smtMyRev2 = smtReverse
 
 {-# ANN myRevBad (SMTEquivIsWithConfig "smtMyRevBad" "") #-}
 myRevBad :: [Int] -> [Int]
@@ -192,6 +222,10 @@ myRevBad (y:ys) = myRev ys ++ [y]
 
 smtMyRevBad :: [Int] -> [Int]
 smtMyRevBad ys = smtFoldLeft (\acc y -> acc $++ [y]) [] ys
+
+{-# ANN myRev_propBad Prop #-}
+myRev_propBad :: [Int] -> Bool
+myRev_propBad xs = myRev xs == xs
 
 {-
 {-# ANN myRevApp1 (SMTEquivIsWithConfig "smtMyRevApp1" "") #-}
@@ -217,3 +251,11 @@ makeFourthElemSix xs = xs
 
 smtMakeFourthElemSix :: [Int] -> [Int]
 smtMakeFourthElemSix xs = smtUpdate xs 3 [6]
+
+{-# ANN myConcatMap (SMTEquivIs "myConcatMapSMT") #-}
+myConcatMap :: (a -> [b]) -> [a] -> [b]
+myConcatMap _ [] = []
+myConcatMap g (x:xs) = g x ++ myConcatMap g xs
+
+myConcatMapSMT :: (a -> [b]) -> [a] -> [b]
+myConcatMapSMT g = smtConcat . smtMap g

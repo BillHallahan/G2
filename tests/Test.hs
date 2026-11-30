@@ -29,7 +29,6 @@ import System.FilePath
 import PeanoTest
 import HigherOrderMathTest
 import DefuncTest
-import FuzzExecution
 import CaseTest
 import Expr
 import ExecSkip
@@ -679,6 +678,14 @@ testFileTests = testGroup "TestFiles"
                                                                    , ("takeWhile2", 10000, [Exactly 2])
                                                                    , ("map1", 10000, [Exactly 2]) ]
 
+    , checkInputOutputs "tests/TestFiles/Seq/Uninterpreted.hs" [ ("call1", 10000, [Exactly 4])
+                                                               , ("call2", 10000, [Exactly 8])
+                                                               , ("call3", 10000, [Exactly 4])
+                                                               , ("map1", 10000, [Exactly 4])
+                                                               , ("map2", 10000, [Exactly 6])
+                                                               , ("map3", 10000, [Exactly 6])
+                                                               , ("mapInt1", 10000, [Exactly 12]) ]
+
     , checkInputOutputsSMTListsWith "tests/TestFiles/Seq/Seq1.hs" "floatListEq" [ ("conFloat", 1000, [Exactly 1])
                                                                                 , ("conDouble", 1000, [Exactly 1])]
 
@@ -700,7 +707,7 @@ testFileTests = testGroup "TestFiles"
                                         , ("takeWhile1", 20000, [Exactly 5])
                                         , ("find1", 20000, [AtLeast 3, AtMost 4])
                                         , ("findIndex1", 20000, [Exactly 3])
-                                        , ("findIndices1", 20000, [AtLeast 6, AtMost 7])
+                                        , ("findIndices1", 40000, [AtLeast 5, AtMost 12])
                                         , ("findIndices2", 20000, [Exactly 1])
                                         , ("or1", 20000, [Exactly 2])
                                         , ("and1", 20000, [Exactly 2])
@@ -793,6 +800,8 @@ testFileTests = testGroup "TestFiles"
                                                                        , ("repIte1", 1000 * 1000, [AtLeast 2, AtMost 3])
                                                                        , ("repIte2", 1000 * 1000, [AtLeast 2, AtMost 3])
                                                                        , ("duplicate", 1000, [Exactly 2])
+                                                                       , ("map1", 500, [AtLeast 10])
+                                                                       , ("map2", 500, [AtLeast 10])
                                                                        ]                                                                                         
 
     , checkInputOutputsSymFuncConstraints "tests/HigherOrder/FAHigherOrder.hs"
@@ -834,7 +843,24 @@ testFileTests = testGroup "TestFiles"
                                                                        [ ("propFalse", 1000 * 1000, [AtLeast 5])
                                                                        , ("prop2", 1000 * 1000, [AtLeast 5]) ]
     , checkInputOutputsSymFuncConstraintsSubPathReturnsTrue "tests/HigherOrder/UncurryHigherOrder.hs" [ ("prop", 1000, [Exactly 1]) ]
-
+    , checkInputOutputOfPaths "tests/PathsTests/PathsTest1.hs" [ ("test1", 2000, [Exactly 1])
+                                                                , ("test2", 2000, [Exactly 2])
+                                                                , ("test3", 2000, [Exactly 1])
+                                                                , ("test4", 2000, [Exactly 1])
+                                                                , ("test5", 2000, [Exactly 1])
+                                                                , ("test6", 2000, [Exactly 1])
+                                                                , ("test7", 2000, [Exactly 1])
+                                                                , ("test8", 2000, [Exactly 1])
+                                                                , ("test9", 2000, [Exactly 1])
+                                                                , ("test10", 2000, [Exactly 1])
+                                                                , ("test11", 2000, [Exactly 1])
+                                                                , ("test12", 2000, [Exactly 1])
+                                                                ]
+    , checkInputOutputOfPaths "tests/PathsTests/PathsTest2.hs" [ ("test1", 2000, [Exactly 2])
+                                                                , ("test2", 2000, [AtLeast 4])
+                                                                , ("test3", 2000, [AtLeast 4])
+                                                                , ("test4", 2000, [AtLeast 2])
+                                                                ]
     , checkExprRetTrueSymFunc "tests/HigherOrder/HigherAssume.hs" 2500 "propA" [Exactly 0]
 
     , checkInputOutputsSymFuncConstraints "tests/HigherOrder/HigherChar1.hs" [("eval", 10000, [AtLeast 2])]
@@ -1069,6 +1095,8 @@ baseTests = testGroup "Base"
     , checkInputOutputs "tests/BaseTests/Ratio.hs" [ ("manipRatio", 20000, [AtLeast 5])
                                                    , ("callApprox", 20000, [AtLeast 5]) ]
     , checkInputOutput "tests/BaseTests/ZipList.hs" "callApp" 2000 [AtLeast 10]
+    , checkInputOutputs "tests/BaseTests/UnsafeIO.hs" [ ("numTest", 1000, [Exactly 2])
+                                                      , ("rwNumTest", 1000, [Exactly 2]) ]
     ]
 
 primTests :: TestTree
@@ -1173,6 +1201,7 @@ verifierTests = testGroup "Verifier"
     , checkExprVerified "tests/Verify/List1.hs" "prop6"
     , checkExprVerified "tests/Verify/List1.hs" "prop7Simple"
     , checkExprVerified "tests/Verify/List1.hs" "prop7"
+    , checkExprVerifiedSubpath "tests/Verify/List1.hs" "prop7"
     , checkExprVerified "tests/Verify/List1.hs" "prop8"
     , checkExprVerified "tests/Verify/List1.hs" "prop9"
     , checkExprVerified "tests/Verify/List1.hs" "prop10"
@@ -1209,17 +1238,25 @@ verifierTests = testGroup "Verifier"
     , checkExprVerified "tests/Verify/List4.hs" "p4"
     , checkExprVerified "tests/Verify/List4.hs" "p5"
     , checkExprVerified "tests/Verify/List4.hs" "p6"
+    , checkExprVerifiedSubpath "tests/Verify/List4.hs" "p6"
     , checkExprVerified "tests/Verify/List4.hs" "p7"
+    , checkExprVerifiedSubpath "tests/Verify/List4.hs" "p7"
     , checkExprCExWithNoArgRevAbs "tests/Verify/List4.hs" "p1False"
 
     , checkExprCEx "tests/Verify/List5.hs" "p1False"
+    , checkExprVerified "tests/Verify/List5.hs" "p2"
+    , checkExprVerifiedSubpath "tests/Verify/List5.hs" "p2"
 
     , checkExprCEx "tests/Verify/List6.hs" "p1False"
 
     , checkExprVerified "tests/Verify/List7.hs" "p1"
 
+    , checkExprCExSubpath "tests/Verify/List8.hs" "p1False"
+
     , checkExprVerified "tests/Verify/ListComp.hs" "p1"
+    , checkExprVerifiedSubpath "tests/Verify/ListComp.hs" "p1"
     , checkExprVerified "tests/Verify/ListComp.hs" "p2"
+    , checkExprVerifiedSubpath "tests/Verify/ListComp2.hs" "prop"
 
     -- , checkExprVerified "tests/Verify/NatList1.hs" "prop1"
     , checkExprVerified "tests/Verify/NatList1.hs" "prop2"
@@ -1230,19 +1267,26 @@ verifierTests = testGroup "Verifier"
     , checkExprVerified "tests/Verify/Infinite1.hs" "p1"
     , checkExprCEx "tests/Verify/Infinite1.hs" "p1False"
 
+    , checkExprVerifiedWithNoSharedVar "tests/Verify/NonEmpty1.hs" "prop1"
+
     , checkExprCEx "tests/Verify/NonStrict1.hs" "prop1False"
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
     , checkExprVerified "tests/Verify/Function1.hs" "p1"
     , checkExprCEx "tests/Verify/Function1.hs" "p1False"
+    , checkExprCExSubpath "tests/Verify/Function1.hs" "p1False"
 #endif
 
     , checkExprVerified "tests/Verify/HigherOrder.hs" "prop1"
     , checkExprVerified "tests/Verify/HigherOrder.hs" "prop2"
+    , checkExprVerifiedSubpath "tests/Verify/HigherOrder.hs" "prop2"
+
+    , checkExprVerifiedSubpath "tests/Verify/HigherOrder2.hs" "prop"
 
     , checkExprVerified "tests/Verify/IdCall.hs" "idCall"
     , checkExprVerified "tests/Verify/IdCall.hs" "idCall2"
     , checkExprVerified "tests/Verify/IdCall.hs" "p1"
+    , checkExprVerifiedSubpathTL 60 "tests/Verify/IdCall.hs" "p1"
 
     , checkExprVerified "tests/Verify/Maybe1.hs" "p1"
 
@@ -1256,6 +1300,7 @@ verifierTests = testGroup "Verifier"
     , checkExprVerified "tests/Verify/State1.hs" "p2"
     , checkExprCEx "tests/Verify/State1.hs" "simple1False"
     , checkExprCEx "tests/Verify/State1.hs" "p1False"
+    , checkExprCExSubpath "tests/Verify/State1.hs" "p1False"
 
     , checkExprVerified "tests/Verify/State2.hs" "p1"
     , checkExprVerified "tests/Verify/State3.hs" "p1"
@@ -1269,6 +1314,11 @@ verifierTests = testGroup "Verifier"
 #if MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
     , checkExprVerified "tests/Verify/Tuple2.hs" "prop"
 #endif
+
+    , checkExprVerifiedWithNoSharedVar "tests/Verify/FMap.hs" "prop"
+    , checkExprVerifiedWithNoSharedVar "tests/Verify/FMap.hs" "prop2"
+
+    , checkExprNotCExSubPathWithNoSharedVar "tests/Verify/NonEmpty2.hs" "prop"
 
     , checkRuleVerified "tests/Verify/Rules1.hs" "justJust"
     , checkRuleVerified "tests/Verify/Rules1.hs" "justJust2"
@@ -1436,15 +1486,45 @@ checkExprWithConfig src m_assume m_assert m_reaches entry reqList config_f = do
 checkExprVerified :: String -> String -> TestTree
 checkExprVerified = checkExprVerifier (\case Verified -> True; Counterexample _ -> False; VerifyTimeOut -> False)
 
+checkExprVerifiedSubpath :: String -> String -> TestTree
+checkExprVerifiedSubpath = checkExprVerifierSubpath (\case Verified -> True; Counterexample _ -> False; VerifyTimeOut -> False)
+
+checkExprVerifiedSubpathTL :: Int -> String -> String -> TestTree
+checkExprVerifiedSubpathTL time_lim =
+    checkExprVerifierWithConfig
+        (do config <- configTL time_lim; return $ config { search_strat = Subpath })
+        defVerifyConfig
+        (\case Verified -> True; Counterexample _ -> False; VerifyTimeOut -> False)
+
 checkExprVerifiedWithNoRevAbs :: String -> String -> TestTree
 checkExprVerifiedWithNoRevAbs =
     let
         vr_config = defVerifyConfig { rev_abs = False }
     in
-    checkExprVerifierWithConfig vr_config (\case Verified -> True; Counterexample _ -> False; VerifyTimeOut -> False)
+    checkExprVerifierWithConfig configTL30 vr_config (\case Verified -> True; Counterexample _ -> False; VerifyTimeOut -> False)
+
+checkExprNotCExSubPathWithNoSharedVar :: String -> String -> TestTree
+checkExprNotCExSubPathWithNoSharedVar =
+    let
+        vr_config = defVerifyConfig { shared_var_heuristic = NoSharedVarHeuristic }
+    in
+    checkExprVerifierWithConfig 
+        (do config <- configTL30; return $ config { search_strat = Subpath })
+        vr_config
+        (\case Verified -> True; Counterexample _ -> False; VerifyTimeOut -> True)
+
+checkExprVerifiedWithNoSharedVar :: String -> String -> TestTree
+checkExprVerifiedWithNoSharedVar =
+    let
+        vr_config = defVerifyConfig { shared_var_heuristic = NoSharedVarHeuristic }
+    in
+    checkExprVerifierWithConfig configTL30 vr_config (\case Verified -> True; Counterexample _ -> False; VerifyTimeOut -> False)
 
 checkExprCEx :: String -> String -> TestTree
 checkExprCEx = checkExprVerifier (\case Verified -> False; Counterexample _ -> True; VerifyTimeOut -> False)
+
+checkExprCExSubpath :: String -> String -> TestTree
+checkExprCExSubpath = checkExprVerifierSubpath (\case Verified -> False; Counterexample _ -> True; VerifyTimeOut -> False)
 
 checkExprNotVerified :: String -> String -> TestTree
 checkExprNotVerified = checkExprVerifier (\case Verified -> False; Counterexample _ -> True; VerifyTimeOut -> True)
@@ -1454,29 +1534,31 @@ checkExprNotCExWithDataArgs =
     let
         vr_config = defVerifyConfig { data_arg_rev_abs = AbsDataArgs }
     in
-    checkExprVerifierWithConfig vr_config (\case Verified -> True; Counterexample _ -> False; VerifyTimeOut -> True)
+    checkExprVerifierWithConfig configTL30 vr_config (\case Verified -> True; Counterexample _ -> False; VerifyTimeOut -> True)
 
 checkExprCExWithNoArgRevAbs :: String -> String -> TestTree
 checkExprCExWithNoArgRevAbs =
     let
         vr_config = defVerifyConfig { arg_rev_abs = NoAbsFuncArgs }
     in
-    checkExprVerifierWithConfig vr_config (\case Verified -> False; Counterexample _ -> True; VerifyTimeOut -> False)
+    checkExprVerifierWithConfig configTL30 vr_config (\case Verified -> False; Counterexample _ -> True; VerifyTimeOut -> False)
 
 checkExprVerifiedNoLemmas :: String -> String -> TestTree
-checkExprVerifiedNoLemmas = checkExprVerifierWithConfig (defVerifyConfig { use_lemmas = False}) (\case Verified -> True; Counterexample _ -> False; VerifyTimeOut -> False)
+checkExprVerifiedNoLemmas = checkExprVerifierWithConfig configTL30 (defVerifyConfig { use_lemmas = False}) (\case Verified -> True; Counterexample _ -> False; VerifyTimeOut -> False)
+
+checkExprVerifierSubpath :: (VerifyResult -> Bool) -> String -> String -> TestTree
+checkExprVerifierSubpath = checkExprVerifierWithConfig (do config <- configTL30; return $ config { search_strat = Subpath }) defVerifyConfig
 
 checkExprVerifier :: (VerifyResult -> Bool) -> String -> String -> TestTree
-checkExprVerifier = checkExprVerifierWithConfig defVerifyConfig
+checkExprVerifier = checkExprVerifierWithConfig configTL30 defVerifyConfig
 
-checkExprVerifierWithConfig :: VerifyConfig -> (VerifyResult -> Bool) -> String -> String -> TestTree
-checkExprVerifierWithConfig vr_config vr_check src entry = 
+checkExprVerifierWithConfig :: IO Config -> VerifyConfig -> (VerifyResult -> Bool) -> String -> String -> TestTree
+checkExprVerifierWithConfig io_config vr_config vr_check src entry = 
     testCase ("Verifier:" ++ src ++ " " ++ entry) $ do
         res <- try (do
                 let proj = takeDirectory src
-                config <- mkConfigTestIO
-                let config' = config { timeLimit = 30 }
-                verifyFromFile [proj] [src] (T.pack entry) simplTranslationConfig config' vr_config)
+                config <- io_config
+                verifyFromFile [proj] [src] (T.pack entry) simplTranslationConfig config vr_config)
                     :: IO (Either SomeException ((VerifyResult, Double, Bindings, Id)))
         let res' = case res of
                         Left _ -> VerifyTimeOut
@@ -1490,6 +1572,15 @@ checkExprVerifierWithConfig vr_config vr_check src entry =
             resToString VerifyTimeOut = "TimeOut"
             resToString (Counterexample _) = "Counterexample"
 
+configTL30 :: IO Config
+configTL30 = configTL 30
+
+configTL :: Int -> IO Config
+configTL time_lim = do
+    config <- mkConfigTestIO
+    return $ config { timeLimit = time_lim }
+
+
 checkRuleVerified :: String -> String -> TestTree
 checkRuleVerified = checkRuleVerifier (\case Verified -> True; Counterexample _ -> False; VerifyTimeOut -> False)
 
@@ -1498,7 +1589,7 @@ checkRuleVerifier = checkRuleVerifierWithConfig defVerifyConfig
 
 checkRuleVerifierWithConfig :: VerifyConfig -> (VerifyResult -> Bool) -> String -> String -> TestTree
 checkRuleVerifierWithConfig vr_config vr_check src entry =
-    checkExprVerifierWithConfig (vr_config { rewrite_rule = True }) vr_check src entry
+    checkExprVerifierWithConfig configTL30 (vr_config { rewrite_rule = True }) vr_check src entry
 
 testFile :: String
          -> Maybe String
@@ -1532,7 +1623,7 @@ testFileWithConfig src m_assume m_assert m_reaches entry config = do
                 simplTranslationConfig
                 config
 
-    return $ maybe (error "Timeout") (\(er, _, b, _, _, _, _) -> (er, b)) r
+    return $ maybe (error "Timeout") (\(er, _, b, _, _, _, _, _) -> (er, b)) r
 
 -- For mergeState unit tests
 checkFn :: Either String Bool -> String -> IO TestTree

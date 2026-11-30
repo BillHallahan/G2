@@ -57,10 +57,9 @@ instance Ord Name where
 
 -- | Disregards the Span
 instance Hashable Name where
-    hashWithSalt s (Name n m i _) =
-        s `hashWithSalt`
-        n `hashWithSalt`
-        m `hashWithSalt` i
+    hashWithSalt s (Name _ _ i _) = s `hashWithSalt` i
+
+    hash (Name _ _ i _) = fromIntegral i
 
 -- | Pairing of a `Name` with a t`Type`
 data Id = Id !Name Type deriving (Show, Eq, Read, Generic, Data, Ord)
@@ -338,6 +337,9 @@ data Primitive = -- Mathematical and logical operators
 
                -- (force x y) forces deep evaluation of x and then returns y
                | Force -- ^ Force :: a -> b -> b
+
+               | UninterpFunc Name -- ^ Id should be a symbolic function, to be used as an uninterpreted function in the SMT solver.
+                                   -- See Note [UninterpFunc Primitive] in G2.Execution.Reducer
 
                -- Errors
                | Error

@@ -17,6 +17,8 @@ module G2.Solver.Simplifier ( Simplifier (..)
                             , HigherOrderSimplifier (..)
 
                             , mkSeqNth
+
+                            , unfoldAppend
                             ) where
 
 import G2.Language
@@ -158,8 +160,10 @@ simplifyString :: Expr -> Expr
 simplifyString e
     | [Prim Eq _, App (Prim StrLen t) v, Lit (LitInt 0) ] <- unApp e
     , TyFun (TyApp _ (TyCon (Name "Char" _ _ _) _)) _ <- t = mkApp [Prim Eq TyUnknown, v, Lit (LitString "")]
+
     | [Prim Eq _, Lit (LitInt 0), App (Prim StrLen t) v ] <- unApp e
     , TyFun (TyApp _ (TyCon (Name "Char" _ _ _) _)) _ <- t = mkApp [Prim Eq TyUnknown, v, Lit (LitString "")]
+
 simplifyString e = e
 
 simplifyAllStrings :: KnownValues -> TypeEnv -> Expr -> Expr
@@ -173,7 +177,58 @@ simplifyAllStrings kv tenv e
               , mkApp [Prim StrReplaceAll str_ra_ty, xs, list, zs ]
               , mkApp [Prim StrReplaceAll str_ra_ty, ys, list, zs ]
               ]
+    -- Rewrite
+    --   (seq.contains (seq.replace_all xs (seq.unit x) ys) (seq.unit x))
+    -- to
+    --   (seq.contains ys (seq.unit x))
+    | [Prim StrContains str_cont_ty, e1 {- seq.replace_all ... -}, e2] <- unApp e
+    , [Prim StrReplaceAll _, _, rep {- seq.unit x -}, ys ] <- unApp e1
+    , [Data cons, _ {- type-}, _ {- head -}, App (Data emp) _] <- unApp rep
+    , dcName cons == dcCons kv
+    , dcName emp == dcEmpty kv
+    , rep == e2 = mkApp [Prim StrContains str_cont_ty, ys, rep]
+
+    -- Rewrite
+    --   (seq.replace_all (str.reverse xs) (seq.unit x) ys)
+    -- to
+    --   (seq.reverse (seq.replace_all xs (seq.unit x) ys))
+    -- if ys is a single character, or if ys is empty
+    | [Prim StrReplaceAll ty_rep, rev, rep {- seq.unit x -}, ys ] <- unApp e
+    , [Prim StrReverse ty_rev, xs] <- unApp rev
+    , [Data cons, _ {- type-}, _ {- head -}, App (Data emp) _] <- unApp rep
+    , shortString kv ys
+    , dcName cons == dcCons kv
+    , dcName emp == dcEmpty kv =
+        mkApp [ Prim StrReverse ty_rev
+              , mkApp [ Prim StrReplaceAll ty_rep, xs, rep, ys]
+              ]
+
+    -- Rewrite
+    --    seq.map f (seq.extract xs i j)
+    -- to be
+    --    (seq.extract (seq.map f xs) i j)
+    -- This both normalizes, making constraints easier to solver, and potentially allows the unfold append simplifier to fire on the map
+    | [ Prim Map ty_map, f, ext] <- unApp e
+    , [ Prim StrSubstr ty_substr, lst, i, j] <- unApp ext =
+        mkApp [ Prim StrSubstr ty_substr
+              , mkApp [ Prim Map ty_map, f, lst]
+              , i
+              , j]
+
+    -- | [Prim Eq _, e1, e2] <- unApp e
+    -- , [Prim StrIndexOf _, xs, ys, Lit (LitInt 0)] <- unApp e1
+    -- , Lit (LitInt (- 1)) <- e2 = App (Prim Not TyUnknown) $ mkApp [ Prim StrContains TyUnknown, xs, ys]
+
 simplifyAllStrings _ _ e = e
+
+shortString :: KnownValues -> Expr -> Bool
+shortString kv e
+    | [Data cons, _ {- type-}, _ {- head -}, App (Data emp) _] <- unApp e
+    , dcName cons == dcCons kv
+    , dcName emp == dcEmpty kv = True
+    | App (Data emp) _ <- e
+    , dcName emp == dcEmpty kv  = True
+    | otherwise = False
 
 splitUpStrApp :: KnownValues -> TypeEnv -> Expr -> Maybe (Expr, Expr)
 splitUpStrApp _ _ e | [Prim StrAppend _, xs, ys] <- unApp e = Just (xs, ys)
@@ -253,7 +308,6 @@ smallEqPC kv (ExtCond e True)
 
 smallEqPC kv (ExtCond (Var (Id n _)) True) = Just (n, mkTrue kv)
 smallEqPC kv (ExtCond (Var (Id n _)) False) = Just (n, mkFalse kv)
-smallEqPC _ (AltCond l (Var (Id n _)) True) = Just (n, Lit l)
 smallEqPC _ _ = Nothing
 
 -- Concretize symbolic literal wrappers. For example Char variables are converted to (C# c#) for some fresh c#
@@ -287,8 +341,8 @@ instance Simplifier LitConc where
                 where
                     t' = tyVarSubst tv_env t
 
-            concAppropEEnv _ _ (Just (E.ExprObj e)) = Just . E.ExprObj $ e
-            concAppropEEnv t e _ = Just . E.ExprObj $ concApprop t e
+            concAppropEEnv _ _ (Just (E.Conc e)) = Just . E.Conc $ e
+            concAppropEEnv t e _ = Just . E.Conc $ concApprop t e
 
             concApprop t e
                 | t' == T.tyInt kv = concInt e
@@ -377,7 +431,7 @@ instance Simplifier HigherOrderSimplifier where
     simplifyPC _ _ pc = [pc]
 
     simplifyPCs _ (State { type_env = tenv, known_values = kv }) pc =
-        splitAnds . modifyASTs (unfoldAppend tenv kv) . inFoldStringVars pc
+        modifyASTs (simplifyUnitMap kv) . splitAnds . modifyASTs (unfoldAppend tenv kv) . inFoldStringVars pc . modifyASTs lenOfMap
 
     simplifyPCWithExprEnv _ s@(State { known_values = kv, tyvar_env = tv_env }) ng eenv pc =
         let 
@@ -393,6 +447,12 @@ instance Simplifier HigherOrderSimplifier where
         (ng'', expr_env s', pcs4)
 
     reverseSimplification _ _ _ m = m
+
+lenOfMap :: Expr -> Expr
+lenOfMap e
+    | [Prim StrLen _, e'] <- unApp e
+    , [Prim Map _, _, e''] <- unApp e' = mkApp [Prim StrLen TyUnknown, e'']
+lenOfMap e = e
 
 unfoldAppend :: TypeEnv -> KnownValues -> Expr -> Expr
 -- Split up folds containg appends
@@ -455,22 +515,56 @@ consToAppend tenv kv (App (App (App (Data dc) (Type t)) x) ys) | dc_name dc == d
     mkApp [Prim StrAppend TyUnknown, xs, ys]
 consToAppend _ _ e = e
 
+-- The identity function can be split, as long as we eventually find a Prim
+-- Note that types don't need to match here, since the type checker does that
+-- for us
+data PrimMatch = SpecificPrim Expr Expr | AnyPrim
+    deriving (Eq, Show)
+
 -- foldl' (\zs x -> zs ++ f x) [] (xs ++ ys)
 -- ==
 -- foldl' (\zs x -> zs ++ f x) [] xs ++ foldl' (\zs x -> zs ++ f x) [] ys
+-- OR
+-- foldl' (\zs x -> if f x then zs ++ [x] else xs) [] (xs ++ ys)
+-- ==
+-- foldl' (\zs x -> if f x then zs ++ [x] else zs) [] xs
+--     ++ foldl' (\zs x -> f x then zs ++ [x] else zs) [] ys
+-- ... and so on. Note that this can generalize to any monoid!
 isSplittableFold :: TypeEnv -> KnownValues -> Expr -> Maybe (Expr, Expr)
-isSplittableFold tenv kv f = isSplittableFold' tenv kv (modifyASTs (consToAppend tenv kv) f)
+isSplittableFold tenv kv f =
+    case isSplittableFold' tenv kv (modifyASTs (consToAppend tenv kv) f) of
+        Just (SpecificPrim pr e) -> Just (pr, e)
+        _ -> Nothing
 
 isSplittableFold' :: TypeEnv
                   -> KnownValues
                   -> Expr -- ^ Function being folded over
-                  -> Maybe (Expr, Expr)
-isSplittableFold' tenv kv (Lam _ (Id col_v1 _) (Lam _ (Id _ _) e))
-    | [pr@(Prim prim _), Var (Id col_v2 t), e2] <- unApp $ makeRightAssoc e
-    , Just ident_e <- HM.lookup prim (assocPrimToIdent tenv kv t)
-    , col_v1 == col_v2
-    , col_v1 `notElem` varNames e2 = Just (pr, ident_e)
+                  -> Maybe PrimMatch
+isSplittableFold' tenv kv (Lam _ (Id col_v1 _) (Lam _ (Id _ _) e)) = checkBody e
+    where
+        checkBody body
+            | [pr@(Prim prim _), Var (Id col_v2 t), e2] <- unApp $ makeRightAssoc body
+            , Just ident_e <- HM.lookup prim (assocPrimToIdent tenv kv t)
+            , col_v1 == col_v2
+            , col_v1 `notElem` varNames e2 = Just $ SpecificPrim pr ident_e
+
+            | Var (Id col_v2 _) <- body
+            , col_v1 == col_v2 = Just AnyPrim
+
+            | [Prim Ite _, cond, tb, fb] <- unApp body
+            , col_v1 `notElem` varNames cond
+            , Just tb1 <- checkBody tb
+            , Just fb1 <- checkBody fb = resolveBranches tb1 fb1
+
+            | otherwise = Nothing
 isSplittableFold' _ _ _ = Nothing
+
+resolveBranches :: PrimMatch -> PrimMatch -> Maybe PrimMatch
+resolveBranches t@(SpecificPrim p1 e1) (SpecificPrim p2 e2) | p1 == p2 && e1 == e2 = Just t
+resolveBranches t@(SpecificPrim _ _) AnyPrim = Just t
+resolveBranches AnyPrim f@(SpecificPrim _ _) = Just f
+resolveBranches AnyPrim AnyPrim = Just AnyPrim
+resolveBranches _ _ = Nothing
 
 assocPrimToIdent :: TypeEnv -> KnownValues -> Type -> HM.HashMap Primitive Expr
 assocPrimToIdent tenv kv t =
@@ -512,14 +606,32 @@ isAssoc _ = False -- Conservative assumption
 -- ==
 -- foldl' (\zs x -> f x:zs) [] ys ++ foldl' (\zs x -> f x:zs) [] xs
 isSplittableFoldRev :: TypeEnv -> KnownValues -> Expr -> Maybe (Expr, Expr)
-isSplittableFoldRev tenv kv f = isSplittableFoldRev' tenv kv (modifyASTs (consToAppend tenv kv) f)
+isSplittableFoldRev tenv kv f =
+    case isSplittableFoldRev' tenv kv (modifyASTs (consToAppend tenv kv) f) of
+        Just (SpecificPrim pr e) -> Just (pr, e)
+        _ -> Nothing
 
-isSplittableFoldRev' :: TypeEnv -> KnownValues -> Expr -> Maybe (Expr, Expr)
-isSplittableFoldRev' tenv kv (Lam _ (Id col_v1 _) (Lam _ (Id _ _) e))
-    | [pr@(Prim prim _), e1, Var (Id col_v2 t)] <- unApp e
-    , Just ident_e <- HM.lookup prim (assocPrimToIdent tenv kv t)
-    , col_v1 == col_v2
-    , col_v1 `notElem` varNames e1 = Just (pr, ident_e)
+isSplittableFoldRev' :: TypeEnv
+                  -> KnownValues
+                  -> Expr -- ^ Function being folded over
+                  -> Maybe PrimMatch
+isSplittableFoldRev' tenv kv (Lam _ (Id col_v1 _) (Lam _ (Id _ _) e)) = checkBody e
+    where
+        checkBody body
+            | [pr@(Prim prim _), e1, Var (Id col_v2 t)] <- unApp $ makeRightAssoc body
+            , Just ident_e <- HM.lookup prim (assocPrimToIdent tenv kv t)
+            , col_v1 == col_v2
+            , col_v1 `notElem` varNames e1 = Just $ SpecificPrim pr ident_e
+
+            | Var (Id col_v2 _) <- body
+            , col_v1 == col_v2 = Just AnyPrim
+
+            | [Prim Ite _, cond, tb, fb] <- unApp body
+            , col_v1 `notElem` varNames cond
+            , Just tb1 <- checkBody tb
+            , Just fb1 <- checkBody fb = resolveBranches tb1 fb1
+
+            | otherwise = Nothing
 isSplittableFoldRev' _ _ _ = Nothing
 
 -- Looks for cases where a fold function is applied to a variable:
@@ -663,6 +775,7 @@ getUnit kv (App
             )
     | dc_name dc_cons == dcCons kv
     , dc_name dc_emp == dcEmpty kv = Just x
+getUnit _ (App (Prim SeqUnit _) e) = Just e
 getUnit _ _ = Nothing
 
 indexOfToAppended :: State t -> NameGen -> PathCond -> ([PathCond], ExprEnv, NameGen)
@@ -778,3 +891,9 @@ mkSeqNth kv tv_env lst ind =
                     _ -> id
     in
     wrap $ mkApp [Prim SeqNth t, lst, ind]
+
+simplifyUnitMap :: KnownValues -> Expr -> Expr
+simplifyUnitMap kv e
+    | [Prim Map _, f, e1] <- unApp e
+    , Just unit_v <- getUnit kv e1 = App (Prim SeqUnit TyUnknown) (App f unit_v)
+    | otherwise = e

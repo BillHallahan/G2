@@ -26,8 +26,13 @@ or switch to executing a different state.
 
 The `runReducer` function reduces States, guided by a `Reducer`, `Halter`, and `Orderer`.
 -}
-module G2.Execution.Reducer ( 
-                              Reducer (..)
+module G2.Execution.Reducer (
+                              ReducerState (..)
+                            , HpcTracker
+                            , initReducerState
+                            , initReducerStatePG
+
+                            , Reducer (..)
 
                             , Halter (..)
                             , InitHalter
@@ -64,6 +69,7 @@ module G2.Execution.Reducer (
                             , stdRed
                             , nonRedPCSymFuncRed
                             , nonRedLibFuncsReducer
+                            , nonRedPathsReducer
                             , nonRedHigherOrderReducer
                             , nonRedPCRed
                             , nonRedPCRedNoPrune
@@ -126,7 +132,7 @@ module G2.Execution.Reducer (
                             , hpcApproximationHalter
                             , approximationHalter'
 
-                            , HPCMemoTable
+                            , HpcMemoTable
                             , noNewHPCHalter
                             , acceptOnlyNewHPC
 
@@ -173,6 +179,7 @@ import G2.Config
 import G2.Data.Utils
 import qualified G2.Language.ExprEnv as E
 import G2.Execution.NormalForms
+import G2.Execution.Internals.NrpcPaths
 import G2.Execution.Internals.Reducer
 import G2.Execution.Rules
 import G2.Interface.ExecRes
@@ -181,7 +188,6 @@ import G2.Language
 import G2.Language.Approximation
 import G2.Language.Typing as Ty
 import G2.Language.KnownValues as KV
-import G2.Language.HPC
 import qualified G2.Language.Monad as MD
 import qualified G2.Language.PathConds as PC
 import qualified G2.Language.Stack as Stck
@@ -464,6 +470,47 @@ nonRedLibFuncs exec_names no_nrpc_names
     , Just e <- E.lookup n eenv = return (Finished, [(s { curr_expr = CurrExpr Evaluate e }, rv)], b)
     | otherwise = return (Finished, [(s, rv)], b)
 
+
+-- | A reducer to skip execution of code that can have branch more than two branches  
+nonRedPathsReducer :: (MonadIO m, Solver solver) =>
+                        solver
+                      -> Config
+                      -> Reducer m Int t
+nonRedPathsReducer solver config =
+    (mkSimpleReducer (\_ -> 0)
+        (nonRedPathCons solver config))
+        { onAccept = \s b nrpc_count -> do
+            if print_num_nrpc config
+                then liftIO . putStrLn $ "NRPCs Generated: " ++ show nrpc_count
+                else return ()
+            return (s, b) }
+
+nonRedPathCons :: (MonadIO m, Solver solver )=> solver -> Config -> RedRules m Int t
+nonRedPathCons solver config rv@(nrpc_count)
+                s@(State { curr_expr = CurrExpr er ce
+                         , expr_env = eenv})
+                b@(Bindings { name_gen = ng })
+    | Case (Var (Id n t')) bindee t alts <- ce
+    , Just n' <- E.deepLookupVar n eenv
+    , E.isSymbolic n' eenv
+    , let s_nrpc = s { curr_expr = CurrExpr er $ Case (Var (Id n' t')) bindee t alts}
+    , Just (s'@(State { curr_expr = CurrExpr _ _ }), _, NRPC { nrpc_lhs = left, nrpc_rhs = right }, ng') <- createNonRedForCase ng Focused s_nrpc = 
+        do
+            (num_paths, reach_tbl') <- liftIO $ paths HS.empty left right s' (b {name_gen = ng'}) solver (reach_table s)
+            when (print_paths config) $ liftIO . putStrLn $ "Paths count: " ++ show num_paths -- ++ " : expression is:" ++ show left
+            if num_paths > nrpcThreshold 
+                then return (Finished, [(s' {reach_table = reach_tbl'}, nrpc_count + 1)], b {name_gen = ng'})
+                else return (Finished, [(s, rv)], b)
+    -- Removing the Tick so standard reducer can reduce case expression. 
+    -- This is to avoid adding a case expression again and again in the nrpc set
+    | Tick t e@(Case {}) <- ce
+    , isNonRedBlockerTick t = do
+        let ce' = removeNonRedBlockerTick e
+            s' = s {curr_expr = CurrExpr Evaluate ce'}
+        return (Finished, [(s', rv)], b)
+    | otherwise = return (Finished, [(s, rv)], b)
+
+
 -- | A reducer to add higher order functions to non reduced path constraints for solving later  
 nonRedHigherOrderReducer :: MonadIO m =>
                             Config
@@ -677,19 +724,9 @@ getNonRedForHigherOrder _ ng s
     | Just (s', _, _, ng1) <- createNonRed ng Focused s = Just (s', ng1)
     | otherwise = Nothing
 
-data ApproxPrevs t = AP { ap_nrpc_states :: [State t], ap_halter_states :: [State t]}
-
-emptyApproxPrevs :: ApproxPrevs t
-emptyApproxPrevs = AP { ap_nrpc_states = [], ap_halter_states = [] }
-
-addApproxPrevs :: SM.MonadState (ApproxPrevs t) m => State t -> m ()
-addApproxPrevs s = do
-    xs <- SM.gets ap_halter_states
-    SM.modify (\a -> a { ap_halter_states = s:xs })
-
 -- | When a newly reached function application is approximated by a previously seen (and thus explored) function application,
 -- shift the new function application into the NRPCs.
-nrpcApproxReducer :: (SM.MonadState (ApproxPrevs t) m, MonadIO m) =>
+nrpcApproxReducer :: (SM.MonadState (ReducerState t) m, MonadIO m) =>
                      HS.HashSet Name -- ^ Names of functions that should not be approximated
                   -> HS.HashSet Name -- ^ Names that should not be inlined (often: top level names from the original source code)
                   -> Config
@@ -719,7 +756,7 @@ nrpcApproxReducer no_inline no_nrpc_names config =
                 --     putStrLn $ "log_path s = " ++ show (log_path s)
                 --     putStrLn $ "num_steps s = " ++ show (num_steps s)
                 let s' = s { curr_expr = CurrExpr Evaluate e, exec_stack = Stck.empty }
-                xs <- SM.gets ap_nrpc_states
+                xs <- getApproxPrevs >>= (return . ap_nrpc_states)
                 approx <- liftIO $ findM (\prev -> do
                                             -- liftIO $ do
                                             --      putStrLn $ "curr_expr s = " ++ show (getExpr s)
@@ -738,7 +775,7 @@ nrpcApproxReducer no_inline no_nrpc_names config =
 
                 case nr_s_ng of
                     Just (nr_s, _, _, ng') | isJust approx -> return (Finished, [(nr_s, rv + 1)], b { name_gen = ng' })
-                    _ -> do SM.modify (\app -> app { ap_nrpc_states = s':xs }); return (Finished, [(s, rv)], b)
+                    _ -> do modifyApproxPrevs (\app -> app { ap_nrpc_states = s':xs }); return (Finished, [(s, rv)], b)
             | Tick nl (Var (Id n _)) <- ce
             , isNonRedBlockerTick nl
             , Just e <- E.lookup n eenv = return (Finished, [(s { curr_expr = CurrExpr Evaluate e }, rv)], b)
@@ -821,10 +858,49 @@ createNonRed' ng
         (ng''', nrs') = addFirstNRPC ng'' focus' e'' (Var new_sym_id) nrs
 
         s' = s { expr_env = eenv'
-               , non_red_path_conds = nrs' }
+            , non_red_path_conds = nrs' }
     in
     Just (s', new_sym_id, NRPC focus' e'' (Var new_sym_id), ng''')
 createNonRed' _ _ _ _ = Nothing
+
+createNonRedForCase :: NameGen
+             -> GenFocus n
+             -> State t
+             -> Maybe
+                      ( State t -- ^ New state with NRPC applied
+                      , Id -- ^ New symbolic variable
+                      , NRPC -- ^ New NRPC
+                      , NameGen)
+createNonRedForCase ng focus
+              s@(State { curr_expr = CurrExpr _ ce
+              , tyvar_env = tvnv
+              , expr_env = eenv
+              , non_red_path_conds = nrs })
+    | Case {} <- ce
+    , (_, stck) <- allApplyFrames (exec_stack s)
+    , let e_ty = typeOf tvnv ce
+    , not $ hasFuncType e_ty = 
+    let
+        (new_sym, ng') = freshSeededName (Name "sym" Nothing 0 Nothing) ng
+        new_sym_id = Id new_sym e_ty
+        eenv' = E.insertSymbolic new_sym_id eenv
+        
+        (te, ng'') = nonRedBlockerTick ng' ce
+
+        focus' = case focus of
+                    Focused -> Focused
+                    Unfocused _ -> Unfocused (idName new_sym_id)
+
+        (ng''', nrs') = addFirstNRPC ng'' focus' te (Var new_sym_id) nrs
+        cexpr' = CurrExpr Return (Var new_sym_id)
+
+        s' = s { curr_expr = cexpr'
+            , expr_env = eenv'
+            , non_red_path_conds = nrs'
+            , exec_stack = stck }
+    in
+    Just (s', new_sym_id, NRPC focus' te (Var new_sym_id), ng''')
+createNonRedForCase _ _ _ = Nothing
 
 hasMagicTypes :: ASTContainer c Type => KnownValues -> c -> Bool
 hasMagicTypes kv = getAny . evalASTs hmt
@@ -843,6 +919,10 @@ allApplyFrames stck = go [] stck stck
 isNonRedBlockerTick :: Tickish -> Bool
 isNonRedBlockerTick (NamedLoc n) = nameOcc n == "NonRedBlocker"
 isNonRedBlockerTick _ = False
+
+removeNonRedBlockerTick :: Expr -> Expr
+removeNonRedBlockerTick e@(Tick t e') = if isNonRedBlockerTick t then e' else e
+removeNonRedBlockerTick e = e
 
 -- Note [Ignore Update Frames]
 -- In `strictRed`, when deciding whether to split up an expression to force strict evaluation of subexpression,
@@ -1155,7 +1235,7 @@ taggerRedStep n _ s@(State {tags = ts}) b@(Bindings { name_gen = ng }) =
     else
         return (Finished, [(s, ())], b)
 
-getLogger :: (MonadIO m, SM.MonadState PrettyGuide m, Show t) => Config -> PrettyTrack t ->  Maybe (Reducer m () t)
+getLogger :: (MonadIO m, SM.MonadState (ReducerState t) m, Show t) => Config -> PrettyTrack t ->  Maybe (Reducer m () t)
 getLogger config pretty_track =
     case logStates config of
         Log Raw fp -> Just (simpleLogger fp)
@@ -1172,14 +1252,14 @@ simpleLogger fn =
                     { updateWithAll = \s -> map (\(s_, i) -> s_ { log_path = log_path s_ ++ [i]} ) $ zip s [1..] }
 
 -- | A Reducer to producer logging output 
-prettyLogger :: (MonadIO m, SM.MonadState PrettyGuide m) => PrettyTrack t -> FilePath -> Reducer m () t
+prettyLogger :: (MonadIO m, SM.MonadState (ReducerState t) m) => PrettyTrack t -> FilePath -> Reducer m () t
 prettyLogger pretty_track fp =
     (mkSimpleReducer
         (const ())
         (\_ s b -> do
-            pg <- SM.get
+            pg <- getPrettyGuide
             let pg' = updatePrettyGuide (s { track = () }) pg
-            SM.put pg'
+            putPrettyGuide pg'
             liftIO $ outputState True stdFileNamer fp (log_path s) s b (\s_ _ -> T.unpack $ prettyState pg' pretty_track s_)
             return (NoProgress, [(s, ())], b)
         )
@@ -1300,10 +1380,10 @@ limLoggerConfig fp = LimLogger { every_n = 0
 
 newtype LLTracker = LLTracker { ll_count :: Int }
 
-getLimLogger :: (MonadIO m, SM.MonadState PrettyGuide m, Named t, Show t) => Config -> PrettyTrack t -> IO (Maybe (Reducer m LLTracker t))
+getLimLogger :: (MonadIO m, SM.MonadState (ReducerState t) m, Named t, Show t) => Config -> PrettyTrack t -> IO (Maybe (Reducer m LLTracker t))
 getLimLogger = getLimLogger' stdFileNamer
 
-getLimLogger' :: (MonadIO m, SM.MonadState PrettyGuide m, Named t, Show t) =>
+getLimLogger' :: (MonadIO m, SM.MonadState (ReducerState t) m, Named t, Show t) =>
                  (State t -> FilePath)
               -> Config
               -> PrettyTrack t
@@ -1368,14 +1448,14 @@ limLogger :: (MonadIO m, Show t) => LimLogger t -> Reducer m LLTracker t
 limLogger ll@(LimLogger {filter_env = f_env}) =
     genLimLogger (\off s b -> liftIO $ outputState (output_files ll) (output_name ll) (lim_output_path ll) off (if f_env then filterStateEnv s else s) b pprExecStateStr) ll
 
-prettyLimLogger :: (MonadIO m, SM.MonadState PrettyGuide m, Named t) => PrettyTrack t -> LimLogger t -> Reducer m LLTracker t
+prettyLimLogger :: (MonadIO m, SM.MonadState (ReducerState t) m, Named t) => PrettyTrack t -> LimLogger t -> Reducer m LLTracker t
 prettyLimLogger pretty_track ll@(LimLogger {filter_env = f_env, order_env = o_env}) =
     genLimLogger (\off s@(State {}) b -> do
-                pg <- SM.get
+                pg <- getPrettyGuide
                 let pg' = updatePrettyGuide s pg
                 let s' = if inline_nrpc ll then inlineNRPC s else s
                     s'' = if inline_fc ll then inlineFC s' else s'
-                SM.put pg'
+                putPrettyGuide pg'
                 let pg'' = setEnvOrdering o_env pg'
                 let s''' = if f_env then filterStateEnv s'' else s''     
                 liftIO $ outputState (output_files ll) (output_name ll) (lim_output_path ll) off s''' b (\s_ _ -> T.unpack $ prettyState pg'' pretty_track s_)
@@ -1450,7 +1530,7 @@ getFileDirAndName dn is n =
     (dir, dir ++ n ++ ".txt")
 
 -- | Output each path and current expression on the command line
-currExprLogger :: (MonadIO m, SM.MonadState PrettyGuide m, Show t) => LimLogger t -> Reducer m LLTracker t
+currExprLogger :: (MonadIO m, SM.MonadState (ReducerState t) m, Show t) => LimLogger t -> Reducer m LLTracker t
 currExprLogger ll@(LimLogger { after_n = aft, before_n = bfr, down_path = down }) = 
     (mkSimpleReducer (const $ LLTracker { ll_count = every_n ll }) rr)
         { updateWithAll = updateWithAllLL
@@ -1463,9 +1543,9 @@ currExprLogger ll@(LimLogger { after_n = aft, before_n = bfr, down_path = down }
             | down `L.isPrefixOf` log_path s || log_path s `L.isPrefixOf` down
             , aft <= length_rules && maybe True (length_rules <=) bfr = do
                 liftIO $ print (log_path s)
-                pg <- SM.get
+                pg <- getPrettyGuide
                 let pg' = updatePrettyGuide (s { track = () }) pg
-                SM.put pg'
+                putPrettyGuide pg'
                 liftIO . T.putStrLn $ printHaskellDirtyPG pg' (getExpr s)
                 return (NoProgress, [(s, llt { ll_count = every_n ll })], b)
             | otherwise =
@@ -1488,7 +1568,7 @@ acceptTimeLogger = do
                             let diff = diffTimeSpec accept_time init_time
                                 diff_secs = (fromInteger (toNanoSecs diff)) / (10 ^ (9 :: Int) :: Double)
 
-                            let file_name = "time_logs/state_accept_log.txt"
+                            let file_name = "logs/state_accept_log.txt"
                             file_exists <- doesFileExist file_name
                             when file_exists $ appendFile file_name (" " ++ show diff_secs)
 
@@ -1714,7 +1794,7 @@ adtHeightHalter f lim = mkSimpleHalter init_h
             | E.isSymbolic n eenv = HS.insert n sym
         update sym _ _ _ = sym
 
-hpcApproximationHalter :: (Named t, SM.MonadState (ApproxPrevs t) m, MonadIO m) =>
+hpcApproximationHalter :: (Named t, SM.MonadState (ReducerState t) m, MonadIO m) =>
                           HS.HashSet Name -- ^ Names that should not be inlined (often: top level names from the original source code)
                        -> Halter m () (ExecRes  t) t
 hpcApproximationHalter = approximationHalter' stop_cond
@@ -1723,7 +1803,7 @@ hpcApproximationHalter = approximationHalter' stop_cond
             let acc_seen_hpc = HS.unions (map (reached_hpc . final_state) $ accepted pr) in
             HS.null $ HS.difference (reached_hpc s) acc_seen_hpc
 
-approximationHalter' :: (Named t, SM.MonadState (ApproxPrevs t) m, MonadIO m) =>
+approximationHalter' :: (Named t, SM.MonadState (ReducerState t) m, MonadIO m) =>
                         (Processed r (State t) -> State t -> State t -> Bool) -- ^ Approximated states are discarded only if they match this condition
                                                                               -- Args: all accepted states, approximated (old) state, approximating (new) state
                      -> HS.HashSet Name -- ^ Names that should not be inlined (often: top level names from the original source code)
@@ -1749,23 +1829,25 @@ approximationHalter' stop_cond no_inline = mkSimpleHalter
             , not . isTyFun . (typeOf tvnv) $ e = do
                 -- liftIO $ do
                 --     putStrLn $ "approx halter log_path s = " ++ show (log_path s) ++ " " ++ show (num_steps s)
-                xs <- SM.gets ap_halter_states
-                let xs' = filter (\x -> num_steps x < num_steps s') xs
+                xs <- getApproxPrevs >>= (return . ap_halter_states)
+                let xs' = filter (\x -> num_steps (apState x) < num_steps s') xs
+                    approx_prepped_s = createApproxPreppedState s'
                 approx <- liftIO $ findM (\prev -> do
-                                                more_res_s <- moreRestrictiveIncludingPCAndNRPC
+                                                more_res_s <- moreRestrictiveIncludingPCAndNRPC'
                                                                 mr_cont
                                                                 Nothing
                                                                 lookupConcOrSymState
                                                                 no_inline
                                                                 prev
-                                                                s'
-                                                return $ more_res_s && stop_cond pr prev s
+                                                                approx_prepped_s
+                                                return $ more_res_s && stop_cond pr (apState prev) s
                                                 ) xs'
                 case approx of
                     Just approx' ->  do
+                        let approx'' = apState approx'
                         liftIO $ do
                             putStrLn $ "    !!! log_path s = " ++ show (log_path s) ++ " " ++ show (num_steps s) ++ "   " ++ show (getNRPCUnique . non_red_path_conds $ s)
-                            putStrLn $ "    !!! log_path approx = " ++ show (log_path approx') ++ " " ++ show (num_steps approx') ++ "   " ++ show (getNRPCUnique . non_red_path_conds $ approx')
+                            putStrLn $ "    !!! log_path approx = " ++ show (log_path approx'') ++ " " ++ show (num_steps approx'') ++ "   " ++ show (getNRPCUnique . non_red_path_conds $ approx'')
                             -- putStrLn $ "    !!! length nrpc s = " ++ show (length (non_red_path_conds s))
                             -- putStrLn $ "    !!! length nrpc approx = " ++ show (length (non_red_path_conds approx'))
                         return (Discard "approximationHalter'")
@@ -1774,7 +1856,7 @@ approximationHalter' stop_cond no_inline = mkSimpleHalter
                         --     putStrLn $ "    !!!modifying with " ++ show (log_path s') ++ " " ++ show (num_steps s)
                         --     putStrLn $ "    !!! stck s = " ++ show (exec_stack s)
                         --     putStrLn $ "    !!! stck s' = " ++ show (exec_stack s')
-                        SM.modify ((\app -> app { ap_halter_states = s':xs }))
+                        modifyApproxPrevs ((\app -> app { ap_halter_states = approx_prepped_s:xs }))
                         return Continue
         -- stop _ _ s | log_path s == [1, 1, 1, 1]
         --            , num_steps s == 103
@@ -1816,7 +1898,7 @@ mrContIgnoreNRPCTicks genLemma lkp s1 s2 ns hm active n1 n2 e1 e2 =
             moreRestrictive' (mrContIgnoreNRPCTicks genLemma lkp) genLemma lkp s1 s2 ns hm active n1 n2 e1 e2'
         _ -> Left []
 
-noNewHPCHalter :: SM.MonadState HPCMemoTable m => HS.HashSet (Maybe T.Text) -> Halter m Unique (ExecRes t) t
+noNewHPCHalter :: SM.MonadState (ReducerState t) m => HS.HashSet (Maybe T.Text) -> Halter m Unique (ExecRes t) t
 noNewHPCHalter mod_name = mkSimpleHalter
                                 (const 0)
                                 (\hv _ _ -> hv)
@@ -1831,13 +1913,13 @@ noNewHPCHalter mod_name = mkSimpleHalter
 
                 if HS.null diff1
                     then do
-                        reachable_hpc <- reachesHPC' mod_name (expr_env s) (curr_expr s, exec_stack s, non_red_path_conds s)
+                        reachable_hpc <- reachesHPC mod_name (expr_env s) (curr_expr s, exec_stack s, non_red_path_conds s)
                         let diff2 = HS.difference reachable_hpc acc_seen_hpc
                         if HS.null diff2 then do return (Discard "noNewHPCHalter") else do return Continue
                     else return Continue
             | otherwise = return Continue
 
-acceptOnlyNewHPC :: (Monad m1, SM.MonadState HPCMemoTable (m2 m1), SM.MonadTrans m2) => Halter m1 r (ExecRes t) t -> Halter (m2 m1) r (ExecRes t) t
+acceptOnlyNewHPC :: (Monad m1, SM.MonadState (ReducerState t) (m2 m1), SM.MonadTrans m2) => Halter m1 r (ExecRes t) t -> Halter (m2 m1) r (ExecRes t) t
 acceptOnlyNewHPC h =
         Halter {
               initHalt = initHalt h
@@ -2330,19 +2412,19 @@ logRedRuleNum (StateDiscarded _) _ [] = do
     liftIO . putStrLn $ "# Red Rules: " ++ show n
 logRedRuleNum _ _ _ = return ()
 
-allOfHeightTerminated :: MonadIO m => Config -> Name -> State t -> IO (AnalyzeStates m rt t)
+allOfHeightTerminated :: MonadIO m => Config -> Name -> State t -> IO (AnalyzeStates m (ExecRes t) t)
 allOfHeightTerminated config func_name init_s = do
     init_time <- liftIO $ getTime Realtime
     curr_height_io <- newIORef (0 :: Int)
 
     let vs = HS.fromList . map idName . E.symbolicIds $ expr_env init_s
-        file_name = "logs/" ++ T.unpack (nameOcc func_name) ++ symb_func ++ ".txt"
-    file_exists <- doesFileExist file_name
+        file_name = T.unpack (nameOcc func_name) ++ symb_func
+    file_exists <- doesFileExist ("logs/time_logs/" ++ file_name ++ ".txt")
     let file_name' = if not file_exists
                         then file_name
-                        else "logs_second/" ++ T.unpack (nameOcc func_name) ++ symb_func ++ ".txt"
+                        else "logs_second/" ++ T.unpack (nameOcc func_name) ++ symb_func
 
-    return $ analysis file_name' init_time curr_height_io vs
+    return $ analysis file_name' init_time curr_height_io (HS.toList vs)
     where
         symb_func = case higherOrderSolver config of
                         SymbolicFunc -> "_symbolic"
@@ -2354,12 +2436,16 @@ allOfHeightTerminated config func_name init_s = do
         worthAnalyzing (StateReduced _ []) = True
         worthAnalyzing (StateReduced s _) =
             case getExpr s of
-                Var (Id n _) -> E.isSymbolic n (expr_env s)
+                Case (Var (Id n _) ) _ _ _ -> E.isSymbolic n (expr_env s)
                 _ -> False
+        
+        toRun (StateReduced _ xs) = xs
+        toRun _ = []
 
-        analysis file_name init_time curr_height_io vs analysis_event _ all_states 
+        analysis file_name_pre init_time curr_height_io vs analysis_event processed all_states 
             | worthAnalyzing analysis_event = do
-                let ms = map (\curr_s -> sum $ (HS.toList $ HS.map (flip adtSum curr_s) vs)) all_states
+                let calcHeight curr_s = sum $ (map (flip adtSum curr_s)  vs)
+                let ms = map calcHeight $ toRun analysis_event ++ all_states
                     m = case ms of
                             [] -> -1
                             _:_ -> minimum ms
@@ -2369,7 +2455,12 @@ allOfHeightTerminated config func_name init_s = do
                     let diff = diffTimeSpec accept_time init_time
                         diff_secs = (fromInteger (toNanoSecs diff)) / (10 ^ (9 :: Int) :: Double)
                     liftIO $ writeIORef curr_height_io m
-                    liftIO . appendFile file_name $ "(" ++ show diff_secs ++ "," ++ show (m - 1) ++ ")" -- "Up to height " ++ show (m - 1) ++ ": "
+                    let time_file_name = "logs/time_logs/" ++ file_name_pre ++ ".txt"
+                        state_count_file_name = "logs/sc_logs/" ++ file_name_pre ++ ".txt"
+                    liftIO . appendFile time_file_name $ "(" ++ show diff_secs ++ "," ++ show (m - 1) ++ ")"
+
+                    let acc_dis_states = filter (\s -> calcHeight s == m - 1) $ map final_state (accepted processed) ++ discarded processed
+                    liftIO . appendFile state_count_file_name $ "(" ++ show (length acc_dis_states + 1) ++ "," ++ show (m - 1) ++ ")"
             | otherwise = return ()
 
 --------
@@ -2390,14 +2481,14 @@ type SolveStates m r t = State t -> Bindings -> m (Result (r, NameGen) () ())
                           -> IO (Processed r (State t), Bindings)
     #-}
 {-# SPECIALIZE runReducer :: Ord b =>
-                             Reducer (SM.StateT PrettyGuide IO) rv t
-                          -> Halter (SM.StateT PrettyGuide IO) hv r t
-                          -> Orderer (SM.StateT PrettyGuide IO) sov b r t
-                          -> SolveStates (SM.StateT PrettyGuide IO) r t
-                          -> [AnalyzeStates (SM.StateT PrettyGuide IO) r t]
+                             Reducer (SM.StateT (ReducerState t) IO) rv t
+                          -> Halter (SM.StateT (ReducerState t) IO) hv r t
+                          -> Orderer (SM.StateT (ReducerState t) IO) sov b r t
+                          -> SolveStates (SM.StateT (ReducerState t) IO) r t
+                          -> [AnalyzeStates (SM.StateT (ReducerState t) IO) r t]
                           -> State t
                           -> Bindings
-                          -> SM.StateT PrettyGuide IO (Processed r (State t), Bindings)
+                          -> SM.StateT (ReducerState t) IO (Processed r (State t), Bindings)
     #-}
 -- | Uses a passed Reducer, Halter and Orderer to execute the reduce on the State, and generated States
 runReducer :: forall m b rv hv sov r t .
@@ -2477,7 +2568,6 @@ runReducer red hal ord solve_r analyze init_state init_bindings = do
                                         then updateHalterWithAll hal reduceds_h_vals ++ error "List returned by updateHalterWithAll is too short."
                                         else repeat h_val
 
-                        
                         sequence_ $ analyze <*> pure (StateReduced s new_states) <*> pure pr <*> pure (map state . concat $ M.elems xs)
 
                         mod_info <- mapM (\(s', r_val', h_val') -> do
@@ -2486,9 +2576,6 @@ runReducer red hal ord solve_r analyze init_state init_bindings = do
                                                             , reducer_val = r_val'
                                                             , halter_val = stepHalter hal h_val' pr new_states s'
                                                             , order_val = or_v}) $ zip3 new_states r_vals h_vals
-
-
-
 
                         case mod_info of
                             (s_h:ss_tail) -> do
@@ -2501,7 +2588,8 @@ runReducer red hal ord solve_r analyze init_state init_bindings = do
                                 runReducer' pr s_h b' xs'
                             [] -> do
                                 onDiscard red "Reducer empty" xs s r_val
-                                runReducerListSwitching pr xs b'
+                                let pr' = pr { discarded = s:discarded pr}
+                                runReducerListSwitching pr' xs b'
 
         {-# INLINABLE switchState #-}
         switchState :: (Monad m, Ord b)

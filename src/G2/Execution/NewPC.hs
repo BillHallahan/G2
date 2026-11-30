@@ -7,8 +7,10 @@ module G2.Execution.NewPC ( NewPC (..)
                           , reduceStateDiff
                           , reduceToFirstDiff ) where
 
+import G2.Config.Config
 import G2.Data.Utils
 import qualified G2.Execution.DataConPCMap as DCPC
+import G2.Execution.Internals.NrpcPaths 
 import G2.Language
 import qualified G2.Language.ExprEnv as E
 import qualified G2.Language.KnownValues as KV
@@ -20,11 +22,12 @@ import G2.Solver.Solver
 
 import G2.Execution.MutVar
 import G2.Execution.LiteralTable
-import G2.Config.Config (DiscardUnknownStates (KeepUnknown))
 
+import Control.Exception
 import Data.List
 import Data.Maybe
 import qualified Data.Sequence as Seq
+import qualified Data.HashSet as H
 
 data NewPC t = NoState
              | SingleState (State t)
@@ -52,23 +55,27 @@ newPCNoStates s = SplitStatePieces s []
 -- diff and put it onto the stack as an Exploring (leaving the rest of the states as Diffs on the stack)
 reduceNewPC :: (Solver solver, Simplifier simplifier)
             => DiscardUnknownStates
+            -> Config
+            -> Bindings
             -> solver
             -> simplifier
             -> NameGen
             -> NewPC t
             -> IO (NameGen, [State t])
-reduceNewPC _ _ _  ng NoState = return (ng, [])
-reduceNewPC _ _ _ ng (SingleState state) = return (ng, [state])
-reduceNewPC discard_unknown_states solver simplifier ng (SplitStatePieces state state_diffs)
+reduceNewPC _ _ _ _ _  ng NoState = return (ng, [])
+reduceNewPC _ _ _ _ _ ng (SingleState state) = return (ng, [state])
+reduceNewPC discard_unknown_states config bindings solver simplifier ng (SplitStatePieces state state_diffs)
     | inLitTableMode state
     , scrut_smt_rep || all (null . new_conc_entries) state_diffs = do
-        let state_diffs' = map elim_conc_entries state_diffs
+        let 
+            -- Rewrite concrete entries and path constraints to use selectors
+            state_diffs' = map (conc_entries_and_pcs_to_selectors) state_diffs
         res <- reduceToFirstDiff discard_unknown_states solver simplifier ng state state_diffs'
         case res of
             Just (ng', first_s, pcs, other_diffs) ->
                 let prev_stck = stopUpdateLastExpl $ exec_stack first_s
                     diffs_pushed = foldr S.push prev_stck $ map wrap other_diffs
-                    expl_pushed = S.push (LitTableFrame (Exploring (PC.fromList pcs)) True) diffs_pushed
+                    expl_pushed = S.push (LitTableFrame (Exploring pcs) True) diffs_pushed
 
                     new_stack = if not $ isTyFun (typeOf tv_env $ unwrapped_ce) then expl_pushed else exec_stack first_s
 
@@ -77,6 +84,11 @@ reduceNewPC discard_unknown_states solver simplifier ng (SplitStatePieces state 
 
                 in return (ng'', [first_s { expr_env = eenv', exec_stack = new_stack, global_lit_table_pc = glob_pc' }])
             Nothing -> return (ng, [])
+    | Nrpc <- paths_nrpc config = do
+        (ng', sds) <- mapAccumMaybeM (\ng' sd -> getValidStateAndDiffs discard_unknown_states solver simplifier ng' state sd) ng state_diffs
+        let (states, sds') = unzip sds
+        updatedStates <- getUpdatedStates states sds' bindings
+        return (ng', updatedStates)
     | otherwise =
         mapAccumMaybeM (\ng' sd -> reduceStateDiff discard_unknown_states solver simplifier ng' state sd) ng state_diffs
     where
@@ -88,34 +100,62 @@ reduceNewPC discard_unknown_states solver simplifier ng (SplitStatePieces state 
 
         scrut_smt_rep = case unwrapped_ce of
                             Case e _ _ _ 
-                                | DCPC.allInDCPC tenv $ typeOf tv_env e -> True
+                                | DCPC.allInDCPC kv tenv $ typeOf tv_env e -> True
                                 | TyCon n _ <- typeOf tv_env e -> n == KV.tyBool kv
                             _ -> False
         
         conc_entry_to_selector n e
             | [Data dc, _] <- unApp e
             , isPrimWrapperDC kv dc = [(n, e)]
-            | Data dc:es <- unApp e =
-                let
-                    dc_t = typeOf tv_env e
-                    i = Id n dc_t
-                    es' = filter (not . isType) es
-                in
-                zipWith (\v j -> case v of
-                                    (Var (Id vn vt)) -> 
-                                        let
-                                            t = TyFun dc_t vt
-                                        in
-                                        (vn, mkApp [Prim (Selector dc j) t, Var i])
-                                    _ -> error "reduceNewPC: expected var") es' [1 :: Int ..]
+            | Data dc:es <- unApp e = to_selector dc es (Var . Id n $ typeOf tv_env e)
             | otherwise = []
+        
+        pc_to_selector (ExtCond e True)
+            | [ Prim Eq _, e1, e2 ] <- unApp e
+            , Data dc:es <- unApp e1
+            , [ Prim (Selector _ _) _, _] <- unApp e2 = to_selector dc es e2
+            | [ Prim Eq _, e1, e2 ] <- unApp e
+            , Var (Id n t) <- e1
+            , [ Prim (Selector _ _) _, _] <- unApp e2 = assert (isPrimType t) [(n, e2)]
+        pc_to_selector _ = []
+
+        to_selector dc es e2 = 
+            let
+                dc_t = typeOf tv_env (mkApp $ Data dc:es)
+                es' = filter (not . isType) es
+            in
+            zipWith (\v j -> case v of
+                                (Var (Id vn vt)) -> 
+                                    let
+                                        t = TyFun dc_t vt
+                                    in
+                                    (vn, mkApp [Prim (Selector dc j) t, e2])
+                                _ -> error "reduceNewPC: expected var") es' [1 :: Int ..]
 
         isType (Type _) = True
         isType _ = False
 
         -- For types being branched on in literal tables, we want to avoid concretization,
-        -- only using the path conds
-        elim_conc_entries d = d { new_conc_entries = concatMap (uncurry conc_entry_to_selector) $ new_conc_entries d}
+        -- only using the path conds.
+        -- When we get a concrete entry like:
+        --      x -> (y, z)
+        -- we rewrite to a concrete entry
+        --      x -> (selector-(,)-1 x, selector-(,)-2 x)
+        -- so that we do not rely on specific variable names `y` and `z` in a literal table.
+        --
+        -- We may then later have a case on a selector:
+        --     case selector-(,)-1 x of
+        --         Nothing -> ...
+        --         Just y -> ...
+        -- we will get a path cond like:
+        --     Just y == selector-(,)-1 x
+        -- we want to turn this into a concrete entry:
+        --     y -> selector-Just-1 (selector-(,)-1 x)
+        -- so that, again, we do not rely on specific names `y` in the literal table
+        conc_entries_and_pcs_to_selectors d =
+            d { new_conc_entries = concatMap (uncurry conc_entry_to_selector) (new_conc_entries d)
+                                ++ concatMap pc_to_selector (new_path_conds d)
+              , new_path_conds = filter (null . pc_to_selector) (new_path_conds d) }
 
         -- Suppose we have:
         --   x == Just y
@@ -141,6 +181,49 @@ reduceNewPC discard_unknown_states solver simplifier ng (SplitStatePieces state 
             | otherwise = Nothing -- error "Expected constructor"
 
         wrap diff = LitTableFrame (Diff diff (path_conds state)) True
+
+        getUpdatedStates :: [State t] -> [StateDiff] -> Bindings -> IO [State t]
+        getUpdatedStates [] _ _ = return []
+        getUpdatedStates _ [] _ = return []
+        getUpdatedStates (st:sts) (state_diff:sds) b = do
+            let
+                nrpcs = toListNRPC $ non_red_path_conds st
+            st' <- compareNrpcAndConcs (new_conc_entries state_diff) nrpcs st b
+            stail <- getUpdatedStates sts sds b
+            return (st': stail)
+        
+        compareNrpcAndConcs :: [(Name, Expr)] -> [NRPC] -> State t -> Bindings -> IO (State t)
+        compareNrpcAndConcs [] _ nrpc_state _ = return nrpc_state
+        compareNrpcAndConcs _ [] nrpc_state _ = return nrpc_state
+        compareNrpcAndConcs c@((nm, _):cvs) (np:nrpcs) nrpc_state b = 
+            let nrpc_r = nrpc_rhs np
+                nrpc_state' = case nrpc_r of
+                        Var (Id n _) -> if nm == n 
+                            then 
+                                ( do
+                                    s' <- callNrpcPathsUpdateState np nrpc_state b 
+                                    let nrpcs' = toListNRPC $ non_red_path_conds s'
+                                    compareNrpcAndConcs cvs nrpcs' s' b
+                                )
+                            else compareNrpcAndConcs c nrpcs nrpc_state b
+                        _ -> error $ "compareNrpcAndConcs: bad right hand side NRPC expr " ++ show nrpc_r
+            in nrpc_state'
+
+        callNrpcPathsUpdateState nrpc nrp_state b = getUpdatedStateIfPathsChanged H.empty nrpc nrp_state b solver
+
+getValidStateAndDiffs :: (Solver solver, Simplifier simplifier)
+                  => DiscardUnknownStates
+                  -> solver
+                  -> simplifier
+                  -> NameGen
+                  -> State t
+                  -> StateDiff
+                  -> IO (Maybe (NameGen, (State t, StateDiff)))
+getValidStateAndDiffs discard_unknown_states solver simplifier ng s sd = do
+    res <- reduceStateDiff discard_unknown_states solver simplifier ng s sd
+    case res of 
+        Just (ng', s') -> return (Just (ng', (s', sd)))
+        Nothing -> return Nothing
 
 -- Find the first diff to explore, when in literal table building mode
 reduceToFirstDiff :: (Solver solver, Simplifier simplifier)

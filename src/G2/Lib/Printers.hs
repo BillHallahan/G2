@@ -412,10 +412,6 @@ isInfixable _ _ = False
 isInfixableName :: Name -> Bool
 isInfixableName = not . T.any isAlphaNum . nameOcc
 
-isApp :: Expr -> Bool
-isApp (App _ _) = True
-isApp _ = False
-
 isChar :: Expr -> Bool
 isChar (App (Data (DataCon { dc_name = Name "C#" _ _ _ })) (Lit (LitChar _))) = True
 isChar _ = False
@@ -601,6 +597,8 @@ mkPrimHaskell pg = pr
 
         pr (TypeIndex _) = "typeIndex"
         pr Force = "force"
+
+        pr (UninterpFunc i) = "(uninterpFunc " <> mkNameHaskell pg i <> ")"
 
         pr ForAllBoundPr = "forall_bound"
 
@@ -827,7 +825,7 @@ prettyFrame pg (LitTableFrame ltc up) = header <> update_str <> ":\n" <> printLi
 
 printLiteralTableCond :: PrettyGuide -> LitTableCond -> T.Text
 printLiteralTableCond pg ltc
-    | (Exploring pc) <- ltc = "exploring " <> prettyPathConds pg pc
+    | (Exploring pc) <- ltc = "exploring " <> prettyPathConds pg (PC.fromList pc)
     | (Diff sd pc) <- ltc = prettyStateDiff pg sd <> "\nold conds to put back:\n"
                                 <> prettyPathConds pg pc <> "---\n"
     | (StartedBuilding n) <- ltc = "started building " <> mkNameHaskell pg n
@@ -866,11 +864,11 @@ prettyLitTable :: PrettyGuide -> LitTable -> T.Text
 prettyLitTable pg (LitTable { lt_arg = lta, lt_rec_funs = ltf, lt_mapping = ltm
                             , lt_errored = lte, lt_init_pcs = lip, lt_partial = ltp
                             , lt_ret_ty = lrt })
-    | HM.null ltm = header <> "empty literal table"
+    | L.null ltm = header <> "empty literal table"
     | otherwise =
         header <> (T.intercalate "\n----------------\n"
-                       (map (\(conds, e) -> prettyPathConds pg conds <> "\n->\n" <> mkDirtyExprHaskell pg e)
-                       (HM.toList ltm)))
+                       (map (\(conds, e) -> prettyPathConds pg (PC.fromList conds) <> "\n->\n" <> mkDirtyExprHaskell pg e)
+                        ltm))
         <> "\n-- end lit table --"
     where
         sym_id = T.intercalate " " $ map (mkIdHaskell pg) lta
@@ -903,9 +901,9 @@ prettyEEnv tv pg@(PG {env_ordering=e_ord}) cexpr estack eenv = T.intercalate "\n
                                     Unordered -> id)
                    . E.toList $ eenv
     where
-        printFunc n e = mkNameHaskell pg n <> " :: " <> mkTypeHaskellPG pg (envObjType tv eenv e)
-                            <> "\n" <> mkNameHaskell pg n <> " = " <> printEnvObj pg e
-        reorder :: [(Name, E.EnvObj)] -> [(Name, E.EnvObj)]
+        printFunc n e = mkNameHaskell pg n <> " :: " <> mkTypeHaskellPG pg (concOrSymType tv eenv e)
+                            <> "\n" <> mkNameHaskell pg n <> " = " <> printConcOrSym pg e
+        reorder :: [(Name, E.ConcOrSym)] -> [(Name, E.ConcOrSym)]
         reorder el = let
                         ce_names = HS.fromList . F.toList . names $ cexpr
                         es_names = HS.fromList . F.toList . names $ estack
@@ -914,23 +912,18 @@ prettyEEnv tv pg@(PG {env_ordering=e_ord}) cexpr estack eenv = T.intercalate "\n
                   ++ L.filter (\(x, _) -> HS.member x es_names && not (HS.member x ce_names)) el
                   ++ L.filter (\(x, _) -> not (HS.member x ce_names) && not (HS.member x es_names)) el
 
-printEnvObj :: PrettyGuide -> E.EnvObj -> T.Text
-printEnvObj pg (E.ExprObj e) = mkDirtyExprHaskell pg e
-printEnvObj pg (E.SymbObj (Id _ t)) = "symbolic " <> mkTypeHaskellPG pg t
+printConcOrSym :: PrettyGuide -> E.ConcOrSym -> T.Text
+printConcOrSym pg (E.Conc e) = mkDirtyExprHaskell pg e
+printConcOrSym pg (E.Sym (Id _ t)) = "symbolic " <> mkTypeHaskellPG pg t
 
-envObjType :: TV.TyVarEnv -> ExprEnv -> E.EnvObj -> Type
-envObjType tvnv _ (E.ExprObj e) = typeOf tvnv e
-envObjType _ _ (E.SymbObj (Id _ t)) = t
+concOrSymType :: TV.TyVarEnv -> ExprEnv -> E.ConcOrSym -> Type
+concOrSymType tvnv _ (E.Conc e) = typeOf tvnv e
+concOrSymType _ _ (E.Sym (Id _ t)) = t
 
 prettyPathConds :: PrettyGuide -> PathConds -> T.Text
 prettyPathConds pg = T.intercalate "\n" . map (prettyPathCond pg) . PC.toList
 
 prettyPathCond :: PrettyGuide -> PathCond -> T.Text
-prettyPathCond pg (AltCond l e b) =
-    let
-        eq = mkLitHaskell NoHash l <> " = " <> mkDirtyExprHaskell pg e
-    in
-    if b then eq else "not (" <> eq <> ")"
 prettyPathCond pg (ExtCond e b) =
     if b then mkDirtyExprHaskell pg e else "not (" <> mkDirtyExprHaskell pg e <> ")"
 prettyPathCond pg (SoftPC pc) =
@@ -956,7 +949,7 @@ prettyNonRedPaths pg nrpc =
     $ toListNRPC nrpc)
 
 prettyFuncConstraints :: PrettyGuide -> FuncConstraints -> T.Text
-prettyFuncConstraints pg = T.intercalate "\n---\n" . map goFuncRec . HM.toList
+prettyFuncConstraints pg = T.intercalate "\n---\n" . map goFuncRec . toListFC
     where
         goFuncRec (fn, fc) = T.intercalate "\n" (map (goFuncCons fn) fc)
 

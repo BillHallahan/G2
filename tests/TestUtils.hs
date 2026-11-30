@@ -37,7 +37,7 @@ mkConfigTestWithMapIO = do
 mkConfigTestWithSMTStringsIO :: IO Config
 mkConfigTestWithSMTStringsIO = do
     config <- mkConfigTestIO
-    return $ config { smt_strings = UseSMTStrings, smt = ConCVC5 }
+    return $ config { smt_strings = UseSMTStrings, smt = [ConCVC5] }
 
 mkConfigTestWithQuantifiedSMTStringsIO :: IO Config
 mkConfigTestWithQuantifiedSMTStringsIO = do
@@ -167,10 +167,6 @@ getIntB e = getInt e False
 getBoolB :: Expr -> (Bool -> Bool) -> Bool
 getBoolB (Data (DataCon n _ _ _)) f = f (nameOcc n == "True")
 getBoolB _ _ = False
-
-isApp :: Expr -> Bool
-isApp (App _ _) = True
-isApp _ = False
 
 isError :: Expr -> Bool
 isError (Prim Error _) = True

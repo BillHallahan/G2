@@ -4,6 +4,7 @@
 
 module G2.Language.Support
     ( module G2.Language.AST
+    , module G2.Language.FuncConstraints
     , module G2.Language.NonRedPathConds
     , module G2.Language.Support
     , module G2.Language.TypeEnv
@@ -21,6 +22,7 @@ module G2.Language.Support
 import G2.Language.AST
 import qualified G2.Language.ExprEnv as E
 import G2.Language.Families
+import G2.Language.FuncConstraints
 import G2.Language.KnownValues
 import G2.Language.MutVarEnv
 import G2.Language.Naming
@@ -88,6 +90,7 @@ data State t = State { expr_env :: E.ExprEnv -- ^ Mapping of `Name`s to `Expr`s
                      , forcing_var :: Bool -- ^ Are we currently forcing deep evaluation of a variable? See Note [Forcing Sharing] in G2.Execution.Rules
 
                      , track :: t
+                     , reach_table :: ReachabilityTable
                      } deriving (Show, Eq, Read, Generic, Data)
 
 type EEDiff = [(Name, Expr)] -- concrete values to insert in ExprEnv
@@ -150,6 +153,8 @@ data CurrExpr = CurrExpr EvalOrReturn Expr
               deriving (Show, Eq, Read, Generic, Data)
 
 instance Hashable CurrExpr
+
+type ReachabilityTable = HM.HashMap Name Bool
 
 -- | Gets the `Expr` represented by a state.
 getExpr :: State t -> Expr
@@ -223,47 +228,6 @@ data CEAction = EnsureEq Expr -- ^ `EnsureEq focus e1` means that we should chec
 
 instance Hashable CEAction
 
--- | Constraints on higher order functions
-data FuncConstraint =
-    FC { fc_preconds :: [Expr]
-       , fc_args :: [Expr]
-       , fc_ret :: Expr
-
-       , fc_split_on :: [FCSplitOn] -- ^ Used during solver- have we used a predicate to split the ith argument?
-       }
-       deriving (Eq, Show, Read, Generic, Data)
-
-instance Hashable FuncConstraint
-
-data FCSplitOn = Split | NoSplit
-                 deriving (Eq, Show, Read, Generic, Data)
-
-instance Hashable FCSplitOn
-
-
-data FCStatus = InitialRun -- ^ Not yet to solving function constraints
-              | SolvingFCs VarLitEqualities -- ^ In the process of solving function constraints. Generated constraints
-                                       -- should be preconditionde on the list of Ids and Lits being equal.
-              | SolvedFCs -- ^ Function constraints have been solved
-              deriving (Eq, Show, Read, Generic, Data)
-
-instance Hashable FCStatus
-
-type VarLitEqualities = [(Id, Lit)]
-
--- data FuncRec = FR { func_name :: Name, func_constraints :: [FuncConstraint] }
---                deriving (Eq, Show, Read, Generic, Data)
-
--- instance Hashable FuncRec
-
-type FuncConstraints = HM.HashMap Name [FuncConstraint]
-
-data FCStateType = PostCall
-                 | FuncArg
-                 deriving (Eq, Show, Read, Generic, Data)
-
-instance Hashable FCStateType
-
 -- | A model is a mapping of symbolic variable names to `Expr`@s@,
 -- typically produced by a solver. 
 type Model = HM.HashMap Name Expr
@@ -314,6 +278,7 @@ instance Named t => Named (State t) where
             <> names (track s)
             <> names (lit_tables s)
             <> names (lit_table_stack s)
+            <> names (reach_table s)
 
     rename old new s =
         State { expr_env = rename old new (expr_env s)
@@ -349,7 +314,8 @@ instance Named t => Named (State t) where
                , global_lit_table_pc = rename old new $ global_lit_table_pc s
                , forcing_var = forcing_var s
                , reached_fc_ticks = rename old new $ reached_fc_ticks s
-               , log_path = log_path s }
+               , log_path = log_path s 
+               , reach_table = rename old new $ reach_table s }
 
     renames hm s =
         State { expr_env = renames hm (expr_env s)
@@ -385,7 +351,8 @@ instance Named t => Named (State t) where
                , global_lit_table_pc = renames hm $ global_lit_table_pc s
                , forcing_var = forcing_var s 
                , reached_fc_ticks = renames hm $ reached_fc_ticks s
-               , log_path = log_path s }
+               , log_path = log_path s
+               , reach_table = renames hm $ reach_table s }
 
 instance ASTContainer t Expr => ASTContainer (State t) Expr where
     containedASTs s = (containedASTs $ type_env s) ++
@@ -406,7 +373,8 @@ instance ASTContainer t Expr => ASTContainer (State t) Expr where
                       (containedASTs $ lit_table_stack s) ++
                       (containedASTs $ global_lit_table_pc s) ++
                       (containedASTs $ reached_fc_ticks s) ++
-                      (containedASTs $ rules s)
+                      (containedASTs $ rules s) ++
+                      (containedASTs $ reach_table s)
 
     modifyContainedASTs f s = s { type_env  = modifyContainedASTs f $ type_env s
                                 , expr_env  = modifyContainedASTs f $ expr_env s
@@ -425,7 +393,8 @@ instance ASTContainer t Expr => ASTContainer (State t) Expr where
                                 , global_lit_table_pc = modifyContainedASTs f $ global_lit_table_pc s
                                 , sym_gens = modifyContainedASTs f $ sym_gens s
                                 , reached_fc_ticks = modifyContainedASTs f $ reached_fc_ticks s
-                                , rules = modifyContainedASTs f $ rules s }
+                                , rules = modifyContainedASTs f $ rules s 
+                                , reach_table = modifyContainedASTs f $ reach_table s }
 
 instance ASTContainer t Type => ASTContainer (State t) Type where
     containedASTs s = ((containedASTs . expr_env) s) ++
@@ -448,7 +417,8 @@ instance ASTContainer t Type => ASTContainer (State t) Type where
                       (containedASTs $ lit_table_stack s) ++
                       (containedASTs $ global_lit_table_pc s) ++
                       (containedASTs $ reached_fc_ticks s) ++
-                      (containedASTs $ rules s)
+                      (containedASTs $ rules s) ++
+                      (containedASTs $ reach_table s)
 
     modifyContainedASTs f s = s { type_env  = (modifyContainedASTs f . type_env) s
                                 , expr_env  = (modifyContainedASTs f . expr_env) s
@@ -469,7 +439,8 @@ instance ASTContainer t Type => ASTContainer (State t) Type where
                                 , lit_table_stack = modifyContainedASTs f $ lit_table_stack s
                                 , global_lit_table_pc = modifyContainedASTs f $ global_lit_table_pc s
                                 , reached_fc_ticks = modifyContainedASTs f $ reached_fc_ticks s
-                                , rules = modifyContainedASTs f $ rules s }
+                                , rules = modifyContainedASTs f $ rules s 
+                                , reach_table = modifyContainedASTs f $ reach_table s }
 
 instance Named Bindings where
     names b = names (fixed_inputs b)
@@ -602,27 +573,6 @@ instance Named Frame where
     renames hm (AssertFrame is e) = AssertFrame (renames hm is) (renames hm e)
     renames hm (LitTableFrame ltc up) = LitTableFrame (renames hm ltc) up
 
-instance Named FuncConstraint where
-    names fc = names (fc_preconds fc) <> names (fc_args fc) <> names (fc_ret fc)
-    rename old new fc = fc { fc_preconds = rename old new (fc_preconds fc)
-                           , fc_args = rename old new (fc_args fc)
-                           , fc_ret = rename old new (fc_ret fc) }
-    renames hm fc = fc { fc_preconds = renames hm (fc_preconds fc)
-                       , fc_args = renames hm (fc_args fc)
-                       , fc_ret = renames hm (fc_ret fc) }
-
-instance ASTContainer FuncConstraint Expr where
-    modifyContainedASTs f fc = fc { fc_preconds = map f (fc_preconds fc)
-                                  , fc_args = map f (fc_args fc)
-                                  , fc_ret = f (fc_ret fc) }
-    containedASTs fc = containedASTs (fc_preconds fc) <> containedASTs (fc_args fc) <> containedASTs (fc_ret fc)
-
-instance ASTContainer FuncConstraint Type where
-    modifyContainedASTs f fc = fc { fc_preconds = modifyContainedASTs f (fc_preconds fc)
-                                  , fc_args = modifyContainedASTs f (fc_args fc)
-                                  , fc_ret = modifyContainedASTs f (fc_ret fc) }
-    containedASTs fc = containedASTs (fc_preconds fc) <> containedASTs (fc_args fc) <> containedASTs (fc_ret fc)
-
 instance Named Handle where
     names (HandleInfo { h_start = s, h_pos = p }) = names s <> names p
 
@@ -644,7 +594,7 @@ instance ASTContainer Handle Type where
     modifyContainedASTs f h@(HandleInfo { h_start = s, h_pos = p }) =
         h { h_start = modifyContainedASTs f s, h_pos = modifyContainedASTs f p }
 
-data LitTableCond = Exploring PathConds
+data LitTableCond = Exploring [PathCond]
                   | Diff StateDiff PathConds
                   | StartedBuilding Name
                   deriving (Show, Eq, Read, Generic, Data)
@@ -653,7 +603,7 @@ instance Hashable LitTableCond
 
 data LitTable = LitTable { lt_arg :: [Id]
                          , lt_rec_funs :: HS.HashSet Expr -- | The functions we have evaluated (so we can check for recursion)
-                         , lt_mapping :: HM.HashMap PathConds Expr
+                         , lt_mapping :: [([PathCond], Expr)]
                          , lt_errored :: Bool -- | Whether an error was encountered during creation or not
                          , lt_init_pcs :: PathConds -- | Conds from the creation process shouldn't linger
                          , lt_partial :: Bool -- | Whether this is a partial table or not
