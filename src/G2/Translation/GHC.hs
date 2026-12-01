@@ -56,6 +56,8 @@ module G2.Translation.GHC ( module GHC
                           , module GHC.Utils.Word64
 #endif
 #if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
+                          , classTyCon
+                          , isUnaryClassId
                           , module GHC.Driver.Config.CoreToStg.Prep
                           , module GHC.CoreToStg.AddImplicitBinds
                           , module GHC.Driver.Env.Types
@@ -121,6 +123,8 @@ import GHC.Driver.Config.Tidy
 #endif
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
+import GHC.Core.Class (classTyCon)
+import GHC.Core.Utils (isUnaryClassId)
 import GHC.Driver.Config.CoreToStg.Prep
 import GHC.CoreToStg.AddImplicitBinds
 import GHC.Driver.Env.Types

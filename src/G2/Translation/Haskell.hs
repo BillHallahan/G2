@@ -35,6 +35,8 @@ module G2.Translation.Haskell
     , mkDataUnsafe
     ) where
 
+import qualified G2.Language.Expr as G2
+import qualified G2.Language.Typing as G2
 import qualified G2.Language.TypeEnv as G2 (AlgDataTy (..))
 import qualified G2.Language.Syntax as G2
 import qualified G2.Language.Families as G2
@@ -450,10 +452,38 @@ mkBinds mb (Rec ves) =
 
 {-# INLINE mkBindTuple #-}
 mkBindTuple :: Monad m => Maybe ModBreaks -> Var -> CoreExpr -> G2.NamesT m (G2.Name, G2.Expr)
-mkBindTuple mb var expr = do
-    i <- mkIdLookup var
-    e <- mkExpr mb expr
-    return (G2.idName i, e)
+mkBindTuple mb var expr
+-- GHC 9.14 treats unary type classes specially, and does not generate correct
+-- definitions for their selectors until the Core to STG conversion.
+-- This is too late for us, so we need special handling.
+#if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
+    | isUnaryClassId var
+    , Just cls <- isClassOpId_maybe var
+    , UnaryClassTyCon dc <- algTyConRhs (classTyCon cls) = do
+        i <- mkIdLookup var
+        g2_dc <- mkData dc
+        let dc_ret_ty = G2.returnType (G2.dc_type g2_dc)
+            named_tyvars = G2.dc_univ_tyvars g2_dc
+            fun_ty = case G2.anonArgumentTypes (G2.dc_type g2_dc) of
+                            [ft] -> ft
+                            ts -> error $ "mkBindTuple: unexpected UnaryClassTyCon" ++ "\n" ++ show i ++ "\n" ++ show ts
+
+            dc_i = G2.Id (G2.Name "x__G2" Nothing 0 Nothing) dc_ret_ty
+            bindee_i = G2.Id (G2.Name "bindee__G2" Nothing 0 Nothing) dc_ret_ty
+            fun_i = G2.Id (G2.Name "f__G2" Nothing 0 Nothing) fun_ty
+            e = G2.mkLams (zip (repeat G2.TypeL) named_tyvars) 
+              . G2.Lam G2.TermL dc_i
+              $ G2.Case (G2.Var dc_i)
+                     bindee_i
+                     fun_ty
+                     [G2.Alt (G2.DataAlt g2_dc [fun_i]) (G2.Var fun_i)]
+        -- e <- trace ("i = " ++ show (G2.idName i)) mkExpr mb expr
+        return (G2.idName i, e)
+#endif
+    | otherwise = do
+        i <- mkIdLookup var
+        e <- mkExpr mb expr
+        return (G2.idName i, e)
 
 mkExpr :: Monad m => Maybe ModBreaks -> CoreExpr -> G2.NamesT m G2.Expr
 mkExpr _ (Var var) = return . G2.Var =<< mkIdLookup var
