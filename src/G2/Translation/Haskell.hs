@@ -83,6 +83,8 @@ equivMods = HM.fromList
 #if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
             , ("GHC.Classes2", "GHC.Internal.Classes")
             , ("GHC.Internal.Bignum.Integer", "GHC.Num.Integer")
+            , ("GHC.Internal.Data.NonEmpty", "Data.List.NonEmpty")
+            , ("GHC.Internal.Magic", "GHC.Magic")
             , ("GHC.Internal.Prim", "GHC.Prim")
             , ("GHC.Internal.Tuple", "GHC.Tuple")
             , ("GHC.Internal.Types", "GHC.Types")
