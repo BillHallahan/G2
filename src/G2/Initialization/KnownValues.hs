@@ -28,18 +28,24 @@ initKnownValues eenv tenv tc =
     ordT = typeWithStrName tenv "Ord"
 
     type_index = exprWithStrName eenv "typeIndex#"
+
+#if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
+    ghc_types = "GHC.Internal.Types"
+#else
+    ghc_types = "GHC.Types"
+#endif
   in
   KnownValues {
       tyCoercion = typeWithStrName tenv "~#" 
     , dcCoercion = dcWithStrName tenv "~#" "Co"
     
-    , tyInt = typeWithStrNameInModule tenv "Int" (Just "GHC.Types")
-    , dcInt = dcWithStrNameInModule tenv "Int" "I#" (Just "GHC.Types")
-    , tyFloat = typeWithStrNameInModule tenv "Float" (Just "GHC.Types")
-    , dcFloat = dcWithStrNameInModule tenv "Float" "F#" (Just "GHC.Types")
+    , tyInt = typeWithStrNameInModule tenv "Int" (Just ghc_types)
+    , dcInt = dcWithStrNameInModule tenv "Int" "I#" (Just ghc_types)
+    , tyFloat = typeWithStrNameInModule tenv "Float" (Just ghc_types)
+    , dcFloat = dcWithStrNameInModule tenv "Float" "F#" (Just ghc_types)
 
-    , tyDouble = typeWithStrNameInModule tenv "Double" (Just "GHC.Types")
-    , dcDouble = dcWithStrNameInModule tenv "Double" "D#" (Just "GHC.Types")
+    , tyDouble = typeWithStrNameInModule tenv "Double" (Just ghc_types)
+    , dcDouble = dcWithStrNameInModule tenv "Double" "D#" (Just ghc_types)
 
     , tyInteger = typeWithStrName tenv "Integer"
     , dcInteger = dcWithStrName tenv "Integer" "Z#"
@@ -47,23 +53,23 @@ initKnownValues eenv tenv tc =
     , tyWord = typeWithStrName tenv "Word"
     , dcWord = dcWithStrName tenv "Word" "W#"
 
-    , tyChar = typeWithStrNameInModule tenv "Char" (Just "GHC.Types")
-    , dcChar = dcWithStrNameInModule tenv "Char" "C#" (Just "GHC.Types")
+    , tyChar = typeWithStrNameInModule tenv "Char" (Just ghc_types)
+    , dcChar = dcWithStrNameInModule tenv "Char" "C#" (Just ghc_types)
 
-    , tyBool = typeWithStrNameInModule tenv "Bool" (Just "GHC.Types")
-    , dcTrue = dcWithStrNameInModule tenv "Bool" "True" (Just "GHC.Types")
-    , dcFalse = dcWithStrNameInModule tenv "Bool" "False" (Just "GHC.Types")
+    , tyBool = typeWithStrNameInModule tenv "Bool" (Just ghc_types)
+    , dcTrue = dcWithStrNameInModule tenv "Bool" "True" (Just ghc_types)
+    , dcFalse = dcWithStrNameInModule tenv "Bool" "False" (Just ghc_types)
 
     , tyRational = typeWithStrName tenv "Rational"
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,6,0,0)
-    , tyList = typeWithStrNameInModule tenv "List" (Just "GHC.Types")
-    , dcCons = dcWithStrNameInModule tenv "List" ":" (Just "GHC.Types")
-    , dcEmpty = dcWithStrNameInModule tenv "List" "[]" (Just "GHC.Types")
+    , tyList = typeWithStrNameInModule tenv "List" (Just ghc_types)
+    , dcCons = dcWithStrNameInModule tenv "List" ":" (Just ghc_types)
+    , dcEmpty = dcWithStrNameInModule tenv "List" "[]" (Just ghc_types)
 #else
-    , tyList = typeWithStrNameInModule tenv "[]" (Just "GHC.Types")
-    , dcCons = dcWithStrNameInModule tenv "[]" ":" (Just "GHC.Types")
-    , dcEmpty = dcWithStrNameInModule tenv "[]" "[]" (Just "GHC.Types")
+    , tyList = typeWithStrNameInModule tenv "[]" (Just ghc_types)
+    , dcCons = dcWithStrNameInModule tenv "[]" ":" (Just ghc_types)
+    , dcEmpty = dcWithStrNameInModule tenv "[]" "[]" (Just ghc_types)
 #endif
 
     , tyMaybe = typeWithStrName tenv "Maybe"

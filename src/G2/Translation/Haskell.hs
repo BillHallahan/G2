@@ -87,11 +87,11 @@ equivMods = HM.fromList
             , ("GHC.Internal.Magic", "GHC.Magic")
             , ("GHC.Internal.Prim", "GHC.Prim")
             , ("GHC.Internal.Tuple", "GHC.Tuple")
-            , ("GHC.Internal.Types", "GHC.Types")
+            , ("GHC.Types2", "GHC.Internal.Types")
 #else
             , ("GHC.Classes2", "GHC.Classes")
-#endif
             , ("GHC.Types2", "GHC.Types")
+#endif
             , ("GHC.Exception.Type", "GHC.Exception")
             , ("GHC.Stack.Types2", "GHC.Stack.Types")
             , ("GHC.Integer2", "GHC.Integer")
