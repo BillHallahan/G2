@@ -1076,7 +1076,7 @@ baseTests = testGroup "Base"
     , checkInputOutputs "tests/BaseTests/NonEmpty.hs" [ ("callMap", 1000, [AtLeast 6])
                                                       , ("nonemptySemigroup", 1000, [AtLeast 6])
                                                       , ("nonemptyFunctor", 1000, [AtLeast 6])
-                                                      , ("nonemptyApp", 1000, [AtLeast 6])
+                                                      , ("nonemptyApp", 5000, [AtLeast 6])
                                                       , ("nonemptyMonad", 1000, [AtLeast 6]) ]
     , checkInputOutputs "tests/BaseTests/ListTests.hs" [ ("test", 1000, [AtLeast 1])
                                                        , ("maxMap", 1000, [AtLeast 4])
