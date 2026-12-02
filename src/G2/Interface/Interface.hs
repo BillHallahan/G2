@@ -54,7 +54,7 @@ import GHC.Paths
 import GHC.Driver.Monad
 import GHC.Utils.Exception
 #else
-import GhcMonad (liftGhcT)
+import GhcMonad (GhcMonad, liftGhcT)
 import Exception
 import qualified Control.Monad.Trans.State as ST
 import qualified Control.Monad.Catch as MC
