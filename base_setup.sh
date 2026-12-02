@@ -1,4 +1,4 @@
-base_commit=a2ace3d
+base_commit=d299605
 stubs_commit=4ff1c36
 
 get_base() {
