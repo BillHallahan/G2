@@ -33,6 +33,8 @@ module G2.Translation.Haskell
     , mkIdUnsafe
     , mkTyConNameUnsafe
     , mkDataUnsafe
+
+    , ghcTypesModule
     ) where
 
 import qualified G2.Language.Expr as G2
@@ -76,6 +78,13 @@ mkG2TyCon :: G2.Name
         -> G2.Kind
         -> G2.Type
 mkG2TyCon n ts k = mkG2TyApp $ G2.TyCon n k:ts
+
+ghcTypesModule :: Maybe T.Text
+#if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
+ghcTypesModule = Just "GHC.Internal.Types"
+#else
+ghcTypesModule = Just "GHC.Types"
+#endif
 
 equivMods :: HM.HashMap T.Text T.Text
 equivMods = HM.fromList

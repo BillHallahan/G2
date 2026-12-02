@@ -13,6 +13,7 @@ import Data.Tuple.Extra
 import G2.Config
 import G2.Language
 import qualified G2.Language.TyVarEnv as TV 
+import G2.Translation.Haskell
 
 _MAX_TUPLE :: Int
 _MAX_TUPLE = 62
@@ -71,26 +72,19 @@ listTypeStr = "[]"
 #endif
 
 listName :: Name
-listName = Name listTypeStr (Just "GHC.Types") 0 Nothing
+listName = Name listTypeStr ghcTypesModule 0 Nothing
 
 specials :: UseSMTDC -> [((Name, [Name]), [(Name, [Type])], Bool)]
 specials use_smt_tuples =
-    let
-#if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
-    ghc_types = "GHC.Internal.Types"
-#else
-    ghc_types = "GHC.Types"
-#endif
-    in
-    [ (( Name listTypeStr (Just ghc_types) 0 Nothing, [aName])
-        , [ (Name "[]" (Just ghc_types) 1 Nothing, [])
-        , (Name ":" (Just ghc_types) 2 Nothing, [aTyVar, mkFullAppedTyCon TV.empty listName [aTyVar] TYPE])]
+    [ (( Name listTypeStr ghcTypesModule 0 Nothing, [aName])
+        , [ (Name "[]" ghcTypesModule 1 Nothing, [])
+        , (Name ":" ghcTypesModule 2 Nothing, [aTyVar, mkFullAppedTyCon TV.empty listName [aTyVar] TYPE])]
         , False
         )
 
-    , ((Name "Bool" (Just ghc_types) 3 Nothing, [])
-        , [ (Name "False" (Just ghc_types) 4 Nothing, [])
-        , (Name "True" (Just ghc_types) 5 Nothing, [])]
+    , ((Name "Bool" ghcTypesModule 3 Nothing, [])
+        , [ (Name "False" ghcTypesModule 4 Nothing, [])
+        , (Name "True" ghcTypesModule 5 Nothing, [])]
         , False)
     ]
     ++
@@ -142,10 +136,8 @@ mkPrimTuples' n | n < 0 = []
                 | otherwise =
                         let
                             s = "(#" `T.append` T.pack (replicate n ',') `T.append` "#)"
-#if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
-                            m = Just "GHC.Internal.Types"
-#elif MIN_VERSION_GLASGOW_HASKELL(9,10,0,0)
-                            m = Just "GHC.Types"
+#if MIN_VERSION_GLASGOW_HASKELL(9,10,0,0)
+                            m = ghcTypesModule
 #else
                             m = Just "GHC.Prim"
 #endif

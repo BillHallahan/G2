@@ -62,7 +62,6 @@ module G2.Translation.GHC ( module GHC
                           , module GHC.CoreToStg.AddImplicitBinds
                           , module GHC.Driver.Env.Types
 #endif
-
                           ) where
 import GHC
 import GHC.Core ( Alt (..)
@@ -145,7 +144,6 @@ import GHC.Driver.Ways
 #endif
 
 #else
-
 module G2.Translation.GHC ( module Avail
                           , module Class
                           , module CoAxiom
