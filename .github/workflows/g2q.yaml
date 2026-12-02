@@ -1,0 +1,67 @@
+name: G2
+
+on:
+  push:
+    branches: [ master, development ]
+  pull_request:
+    branches: [ master, development ]
+
+jobs:
+  build:
+
+    runs-on: ubuntu-24.04
+
+    strategy:
+      matrix:
+        # semaphore requires ghc 9.8+ and cabal 3.12+
+        # hardcoded for now since comparing version strings is ugly
+        compiler: [ { ghc: '8.10.7', cabal: '3.10', semaphore: '' },
+                    { ghc: '9.0.2', cabal: '3.10', semaphore: '' },
+                    { ghc: '9.2.8', cabal: '3.10', semaphore: '' },
+                    { ghc: '9.4.4', cabal: '3.10', semaphore: '' },
+                    { ghc: '9.6.1', cabal: '3.10', semaphore: '' },
+                    { ghc: '9.8.4', cabal: '3.12', semaphore: '--semaphore' },
+                    { ghc: '9.10.3', cabal: '3.12', semaphore: '--semaphore' },
+                    { ghc: '9.12.2', cabal: '3.12', semaphore: '--semaphore' },
+                    { ghc: '9.14.1', cabal: '3.12', semaphore: '--semaphore' } ]
+        test: [ { test: test-g2q, lh: '-support-lh' } ]
+    steps:
+    - uses: actions/checkout@v3
+    - uses: haskell-actions/setup@v2
+      id: setup-haskell-cabal
+      with:
+        ghc-version: ${{ matrix.compiler.ghc }}
+        cabal-version: ${{ matrix.compiler.cabal }}
+
+    - run: cabal update
+    - run: cabal configure -j ${{ matrix.compiler.semaphore }} --enable-tests -f ${{ matrix.test.lh }}
+    - run: cabal freeze
+    # - uses: actions/cache@v3
+    #   with:
+    #     path: |
+    #       ${{ steps.setup-haskell-cabal.outputs.cabal-store }}
+    #       dist-newstyle
+    #     key: cabal-${{ runner.os }}-${{ matrix.compiler.ghc }}-${{ hashFiles('cabal.project.freeze') }}
+    #     restore-keys: |
+    #       cabal-${{ runner.os }}-${{ matrix.compiler.ghc }}-
+
+    - name: Setup Z3
+      id: z3
+      uses: cda-tum/setup-z3@v1
+      with:
+        version: 4.16.0
+
+    - name: Install CVC5
+      run: sudo apt-get install cvc5
+
+    - name: Getting custom base
+      run: bash base_setup.sh
+
+    - name: Install dependencies
+      run: |
+        cabal install --only-dependencies
+        cabal build
+    - name: Build
+      run: cabal build
+    - name: Run tests
+      run: cabal run ${{ matrix.test.test }}

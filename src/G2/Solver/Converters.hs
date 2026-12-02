@@ -64,6 +64,7 @@ import qualified G2.Language.PathConds as PC
 import G2.Solver.Language
 import G2.Solver.Solver
 import qualified G2.Language.TyVarEnv as TV
+import G2.Translation
 
 #if MIN_VERSION_text_builder(0,6,8)
 import qualified TextBuilder as TB
@@ -552,7 +553,8 @@ exprToSMT _ (Data (DataCon n (TyCon (Name "Bool" _ _ _) _ ) _ _)) =
 exprToSMT _ (Data (DataCon n _ _ _)) = DataSMT (nameToStr n) [] Nothing
 exprToSMT tv (App (Data (DataCon (Name "[]" _ _ _) _ _ _)) type_t@(Type t))
     | Just (TyCon (Name "Char" _ _ _) _) <- TV.deepLookup tv type_t = VString ""
-    | Just (TyApp (TyCon (Name "Any" (Just "GHC.Types") _ _) _) _) <- TV.deepLookup tv type_t = VString ""
+    | Just (TyApp (TyCon (Name "Any" md _ _) _) _) <- TV.deepLookup tv type_t
+    , md == ghcTypesModule = VString ""
     | SortSeq seq_cont <- adtTypeToSMTSeq tv t = SeqEmptySMT seq_cont
     | otherwise = VString ""
 exprToSMT tv e | [ Data (DataCon (Name ":" _ _ _) _ _ _)
@@ -956,7 +958,7 @@ typeToSMT tv (TyApp (TyCon (Name "List" _ _ _) _) (TyVar (Id n _)))
     | Just (TyCon (Name "Char" _ _ _) _) <- TV.deepLookupName tv n = SortString
 typeToSMT tv (TyApp (TyCon (Name "List" _ _ _) _) t) = adtTypeToSMTSeq tv t
 #else
-typeToSMT _ (TyApp (TyCon (Name "[]" _ _ _) _) (TyApp (TyCon (Name "Any" (Just "GHC.Types") _ _) _) _)) = SortString
+typeToSMT _ (TyApp (TyCon (Name "[]" _ _ _) _) (TyApp (TyCon (Name "Any" md _ _) _) _)) | md == ghcTypesModule = SortString
 typeToSMT _ (TyApp (TyCon (Name "[]" _ _ _) _) (TyCon (Name "Char" _ _ _) _)) = SortString
 typeToSMT tv (TyApp (TyCon (Name "[]" _ _ _) _) (TyVar (Id n _)))
     | Just (TyCon (Name "Char" _ _ _) _) <- TV.deepLookupName tv n = SortString
@@ -977,8 +979,8 @@ typeToSMT tv t | (TyCon n _:ts) <- unTyApp t = ADTSort (nameToStr n) $ map (type
 typeToSMT _ t = error $ "Unsupported type in typeToSMT: " ++ show t
 
 adtTypeToSMTSeq :: TyVarEnv -> Type -> Sort
-adtTypeToSMTSeq _ (TyApp (TyCon (Name "Any" (Just "GHC.Types") _ _) _) _) = SortString
-adtTypeToSMTSeq _ (TyApp (TyApp (TyCon (Name "ZonkAny" (Just "GHC.Types") _ _) _) _) _) = SortString
+adtTypeToSMTSeq _ (TyApp (TyCon (Name "Any" md _ _) _) _) | md == ghcTypesModule = SortString
+adtTypeToSMTSeq _ (TyApp (TyApp (TyCon (Name "ZonkAny" md _ _) _) _) _) | md == ghcTypesModule = SortString
 adtTypeToSMTSeq _ (TyCon (Name "Int" _ _ _) _) = SortSeq SortInt
 adtTypeToSMTSeq _ (TyCon (Name "Integer" _ _ _) _) = SortSeq SortInt
 adtTypeToSMTSeq _ (TyCon (Name "Float" _ _ _) _) = SortSeq SortFloat
