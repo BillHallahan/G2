@@ -37,8 +37,10 @@ module G2.Translation.Haskell
     , ghcTypesModule
     ) where
 
+#if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
 import qualified G2.Language.Expr as G2
 import qualified G2.Language.Typing as G2
+#endif
 import qualified G2.Language.TypeEnv as G2 (AlgDataTy (..))
 import qualified G2.Language.Syntax as G2
 import qualified G2.Language.Families as G2
