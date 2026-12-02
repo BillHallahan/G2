@@ -14,3 +14,6 @@ nonemptyFunctor = fmap (+ 1)
 
 nonemptyApp :: NonEmpty Int -> NonEmpty Int
 nonemptyApp xs = ((+ 1) :| [(* 2), (+ 10)]) <*> xs
+
+nonemptyMonad :: NonEmpty Int -> NonEmpty Int
+nonemptyMonad xs = xs >>= (\x -> x :| [x])
