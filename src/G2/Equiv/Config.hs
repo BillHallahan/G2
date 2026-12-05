@@ -8,10 +8,8 @@ module G2.Equiv.Config ( NebulaConfig (..)
 
 import G2.Config.Config
 
-import Data.Monoid ((<>))
 import qualified Data.Text as T
 import Options.Applicative
-import Text.Read
 
 -- Config options
 data NebulaConfig = NC { limit :: Int
@@ -19,14 +17,17 @@ data NebulaConfig = NC { limit :: Int
                        , print_summary :: SummaryMode
                        , use_labeled_errors :: UseLabeledErrors
                        , log_states :: LogMode -- ^ Determines whether to Log states, and if logging states, how to do so.
-                       , sync :: Bool }
+                       , log_rule :: Maybe String -- ^ Allow user to log the states for specific rule. 
+                       , sync :: Bool 
+                       , symbolic_unmapped :: Bool}
 
 data SummaryMode = SM { have_summary :: Bool
                       , have_history :: Bool
-                      , have_lemma_details :: Bool }
+                      , have_lemma_details :: Bool
+                      , only_unresolved :: Bool }
 
 noSummary :: SummaryMode
-noSummary = SM False False False
+noSummary = SM False False False False
 
 data UseLabeledErrors = UseLabeledErrors | NoLabeledErrors deriving (Eq, Show, Read)
 
@@ -74,22 +75,40 @@ mkNebulaConfig = NC
         <*> mkSummaryMode
         <*> flag UseLabeledErrors NoLabeledErrors (long "no-labeled-errors" <> help "disable labeled errors, treating all errors as equivalent")
         <*> mkLogMode
+        <*> mkLogRule
         <*> flag False True (long "sync" <> help "sync the left and right expressions prior to symbolic execution")
+        <*> flag True False (long "sym-unmapped" <> help "automatically treat unmapped function as symbolic")
+
+mkLogRule :: Parser (Maybe String)
+mkLogRule =
+    option (maybeReader (Just . Just))
+            ( long "log-rule"
+            <> metavar "RULE"
+            <> value Nothing
+            <> help "Output states for this rule when logging")
 
 mkSummaryMode :: Parser SummaryMode
 mkSummaryMode =
-    (flag noSummary (SM True False False)
+    (flag noSummary (SM True False False False)
             (long "summarize"
             <> help "provide a summary with no history"))
     <|>
-    (flag noSummary (SM True True False)
+    (flag noSummary (SM True False False True)
+            (long "unresolved-summarize"
+            <> help "summarize only the unresolved obligations"))
+    <|>
+    (flag noSummary (SM True True False True)
+            (long "unresolved-hist-summarize"
+            <> help "unresolved obligations with histories"))
+    <|>
+    (flag noSummary (SM True True False False)
             (long "hist-summarize"
             <> help "provide a summary with history"))
     <|>
-    (flag noSummary (SM True False True)
+    (flag noSummary (SM True False True False)
             (long "lemmas-summarize"
             <> help "provide a summary with all lemma results"))
     <|>
-    (flag noSummary (SM True True True)
+    (flag noSummary (SM True True True False)
             (long "lemmas-hist-summarize"
             <> help "provide a summary with history and lemma results"))

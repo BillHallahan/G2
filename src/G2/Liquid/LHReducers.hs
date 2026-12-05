@@ -25,14 +25,18 @@ module G2.Liquid.LHReducers ( lhRed
                             , minAbstractCalls
 
                             , lhReduce
-                            , initialTrack) where
+                            , initialTrack
+                            
+                            , NaNInfBlockSimplifier (..)) where
 
 import G2.Execution.NormalForms
 import G2.Execution.Reducer
 import G2.Execution.Rules
+import G2.Interface.ExecRes
 import G2.Language
 import qualified G2.Language.Stack as Stck
 import qualified G2.Language.ExprEnv as E
+import G2.Solver.Simplifier
 import G2.Liquid.Annotations
 import G2.Liquid.Conversion
 import G2.Liquid.Helpers
@@ -83,22 +87,6 @@ lhReduce cfn s@(State { curr_expr = CurrExpr Evaluate (Tick (NamedLoc tn) e@(Ass
                     | otherwise = Nothing
 
 lhReduce _ _ = Nothing
-
--- Counts the maximal number of Vars with names in the ExprEnv
--- that could be evaluated along any one path in the function
-initialTrack :: ExprEnv -> Expr -> Int
-initialTrack eenv (Var (Id n _)) =
-    case E.lookup n eenv of
-        Just _ -> 1
-        Nothing -> 0
-initialTrack eenv (App e e') = initialTrack eenv e + initialTrack eenv e'
-initialTrack eenv (Lam _ _ e) = initialTrack eenv e
-initialTrack eenv (Let b e) = initialTrack eenv e + (getSum $ evalContainedASTs (Sum . initialTrack eenv) b)
-initialTrack eenv (Case e _ _ a) = initialTrack eenv e + (getMax $ evalContainedASTs (Max . initialTrack eenv) a)
-initialTrack eenv (Cast e _) = initialTrack eenv e
-initialTrack eenv (Assume _ _ e) = initialTrack eenv e
-initialTrack eenv (Assert _ _ e) = initialTrack eenv e
-initialTrack _ _ = 0
 
 data LHTracker = LHTracker { abstract_calls :: [FuncCall]
                            , last_var :: Maybe Name
@@ -198,9 +186,9 @@ redArbErrors = mkSimpleReducer (const ()) rr
         rr _ s@(State { curr_expr = CurrExpr er (Tick tick (Let [(_, Type t)] _)) }) b 
             | tick == arbErrorTickish =
                 let
-                    (arb, _) = arbValue t (type_env s) (arb_value_gen b)
+                    (arb, tv_env', _, ng') = arbValue s (name_gen b) t (arb_value_gen b)
                 in
-                return (InProgress, [(s { curr_expr = CurrExpr er arb }, ())], b)
+                return (InProgress, [(s { curr_expr = CurrExpr er arb, tyvar_env = tv_env' }, ())], b { name_gen = ng' })
         rr _ s b = return (Finished, [(s, ())], b)
 
 -- LHLimitByAcceptedHalter should always be used
@@ -221,7 +209,7 @@ redArbErrors = mkSimpleReducer (const ()) rr
 -- many steps.
 
 -- | Halt if we go `n` steps past another, already accepted state
-lhLimitByAcceptedHalter :: Monad m => Int -> Halter m (Maybe Int) LHTracker
+lhLimitByAcceptedHalter :: Monad m => Int -> Halter m (Maybe Int) (ExecRes LHTracker) LHTracker
 lhLimitByAcceptedHalter co =
     (mkSimpleHalter (const Nothing) update stop (\hv _ _ _ -> hv)) { discardOnStart = discard }
     where
@@ -235,15 +223,16 @@ lhLimitByAcceptedHalter co =
         update _ (Processed { accepted = []}) _ = Nothing
         update _ (Processed { accepted = acc@(_:_)}) _ =
             Just . minimum . map num_steps
-                $ allMin (length . abstract_calls . track) acc
+                . allMin (length . abstract_calls . track)
+                $ map final_state acc
         
         stop Nothing _ _ = return Continue
         stop (Just nAcc) _ s =
             return $ if num_steps s > nAcc + co then Switch else Continue
 
 -- | Runs the state that had the fewest number of rules applied.
-lhLimitByAcceptedOrderer :: Orderer () Int t
-lhLimitByAcceptedOrderer = mkSimpleOrderer (const ()) (\_ _ -> num_steps) (\_ _ _ -> ())
+lhLimitByAcceptedOrderer :: Monad m => Orderer m () Int r t
+lhLimitByAcceptedOrderer = mkSimpleOrderer (const ()) (\_ _ -> return . num_steps ) (\_ _ -> return ())
 
 allMin :: Ord b => (a -> b) -> [a] -> [a]
 allMin f xs =
@@ -254,33 +243,50 @@ allMin f xs =
 
 -- | Halt if we abstract more calls than some other already accepted state
 {-# INLINE lhAbsHalter #-}
-lhAbsHalter :: Monad m => T.Text -> Maybe T.Text -> ExprEnv -> Halter m Int LHTracker
-lhAbsHalter entry modn eenv = mkSimpleHalter initial update stop step
+lhAbsHalter :: Monad m => Maybe Int -> T.Text -> Maybe T.Text -> ExprEnv -> Halter m Int (ExecRes LHTracker) LHTracker
+lhAbsHalter max_cf entry modn eenv = mkSimpleHalter initial update stop step
     where
-        -- We initialize the maximal number of abstracted variables,
-        -- to the number of variables in the entry function
         initial _ =
             let 
-                fe = case E.occLookup entry modn eenv of
-                    Just e -> e
+                fe = case E.lookupNameMod entry modn eenv of
+                    Just (_, e) -> e
                     Nothing -> error $ "initOrder: Bad function passed\n" ++ show entry ++ " " ++ show modn
+                
+                init_tr = initialTrack eenv fe
             in
-            initialTrack eenv fe
+            fromMaybe init_tr max_cf
 
         update ii (Processed {accepted = acc}) _ =
-            minimum $ ii:mapMaybe (\s -> case true_assert s of
-                                            True -> Just . length . abstract_calls . track $ s
+            minimum $ ii:mapMaybe (\er -> case true_assert (final_state er) of
+                                            True -> Just . length . abstract_calls . track . final_state $ er
                                             False -> Nothing) acc
 
         stop hv _ s =
             return $ if length (abstract_calls $ track s) > hv
-                then Discard
+                then Discard "lhAbsHalter"
                 else Continue
 
         step hv _ _ _ = hv
 
+-- Counts the maximal number of Vars with names in the ExprEnv
+-- that could be evaluated along any one path in the function
+initialTrack :: ExprEnv -> Expr -> Int
+initialTrack eenv (Var (Id n _)) =
+    case E.lookup n eenv of
+        Just _ -> 1
+        Nothing -> 0
+initialTrack eenv (App e e') = initialTrack eenv e + initialTrack eenv e'
+initialTrack eenv (Lam _ _ e) = initialTrack eenv e
+initialTrack eenv (Let b e) = initialTrack eenv e + (getSum $ evalContainedASTs (Sum . initialTrack eenv) b)
+initialTrack eenv (Case e _ _ a) = initialTrack eenv e + (getMax $ evalContainedASTs (Max . initialTrack eenv) a)
+initialTrack eenv (Cast e _) = initialTrack eenv e
+initialTrack eenv (Assume _ _ e) = initialTrack eenv e
+initialTrack eenv (Assert _ _ e) = initialTrack eenv e
+initialTrack eenv (NonDet es) = maximum $ map (initialTrack eenv) es
+initialTrack _ _ = 0
+
 {-# INLINE lhMaxOutputsHalter #-}
-lhMaxOutputsHalter :: Monad m => Int -> Halter m Int LHTracker
+lhMaxOutputsHalter :: Monad m => Int -> Halter m Int (ExecRes LHTracker) LHTracker
 lhMaxOutputsHalter mx = (mkSimpleHalter
                             (const mx)
                             (\hv _ _ -> hv)
@@ -289,15 +295,16 @@ lhMaxOutputsHalter mx = (mkSimpleHalter
     where
         discard m (Processed { accepted = acc }) _ = length acc' >= m
             where
-                min_abs = minAbstractCalls acc
-                acc' = filter (\s -> abstractCallsNum s == min_abs) acc
+                acc_s = map final_state acc
+                min_abs = minAbstractCalls acc_s
+                acc' = filter (\s -> abstractCallsNum s == min_abs) acc_s
 
 {-# INLINE lhStdTimerHalter #-}
-lhStdTimerHalter :: (MonadIO m, MonadIO m_run) => NominalDiffTime -> m (Halter m_run Int t)
+lhStdTimerHalter :: (MonadIO m, MonadIO m_run) => NominalDiffTime -> m (Halter m_run Int (ExecRes t) t)
 lhStdTimerHalter ms = lhTimerHalter ms 10
 
 {-# INLINE lhTimerHalter #-}
-lhTimerHalter :: (MonadIO m, MonadIO m_run) => NominalDiffTime -> Int -> m (Halter m_run Int t)
+lhTimerHalter :: (MonadIO m, MonadIO m_run) => NominalDiffTime -> Int -> m (Halter m_run Int (ExecRes t) t)
 lhTimerHalter ms ce = do
     curr <- liftIO $ getCurrentTime
     return $ mkSimpleHalter (const 0)
@@ -307,12 +314,12 @@ lhTimerHalter ms ce = do
     where
         stop it v (Processed { accepted = acc }) _
             | v == 0
-            , any true_assert acc = do
+            , any (true_assert . final_state) acc = do
                 curr <- liftIO $ getCurrentTime
                 let t_diff = diffUTCTime curr it
 
                 if t_diff > ms
-                    then return Discard
+                    then return $ Discard "lhTimerHalter"
                     else return Continue
             | otherwise = return Continue
 
@@ -334,8 +341,8 @@ nonRedAbstractReturnsRedStep _
                            , exec_stack = stck
                            , track = LHTracker { abstract_calls = afs }
                            , true_assert = True })
-                  b@(Bindings { deepseq_walkers = ds})
-    | Just af <- firstJust (absRetToRed eenv ds) afs = do
+                  b
+    | Just af <- firstJust (absRetToRed eenv) afs = do
         let stck' = Stck.push (CurrExprFrame NoAction cexpr) stck
             cexpr' = CurrExpr Evaluate af
 
@@ -348,17 +355,15 @@ nonRedAbstractReturnsRedStep _
         return (Finished, [(s, ())], b)
 nonRedAbstractReturnsRedStep _ s b = return (Finished, [(s, ())], b)
 
-absRetToRed :: ExprEnv -> Walkers -> FuncCall -> Maybe Expr
-absRetToRed eenv ds (FuncCall { returns = r })
-    | not . normalForm eenv $ r
-    , Just strict_e <- mkStrict_maybe ds r =
-        Just $ fillLHDictArgs ds strict_e 
+absRetToRed :: ExprEnv -> FuncCall -> Maybe Expr
+absRetToRed eenv (FuncCall { returns = r })
+    | not . normalForm eenv $ r = Just r 
     | otherwise = Nothing
 
 -- | Accepts a state when it is in SWHNF, true_assert is true,
 -- and all abstracted functions have reduced returns.
 -- Discards it if in SWHNF and true_assert is false
-lhAcceptIfViolatedHalter :: Monad m => Halter m () LHTracker
+lhAcceptIfViolatedHalter :: Monad m => Halter m () r LHTracker
 lhAcceptIfViolatedHalter = mkSimpleHalter (const ()) (\_ _ _ -> ()) stop (\_ _ _ _ -> ())
     where
         stop _ _ s =
@@ -371,10 +376,10 @@ lhAcceptIfViolatedHalter = mkSimpleHalter (const ()) (\_ _ _ -> ()) stop (\_ _ _
                     | true_assert s
                     , all (normalForm eenv . returns) abs_calls -> return Accept
                     | true_assert s -> return Continue
-                    | otherwise -> return Discard
+                    | otherwise -> return (Discard "lhAcceptIfViolatedHalter")
                 False -> return Continue
 
-lhSWHNFHalter :: Monad m => Halter m () LHTracker
+lhSWHNFHalter :: Monad m => Halter m () r LHTracker
 lhSWHNFHalter = mkSimpleHalter (const ()) (\_ _ _ -> ()) stop (\_ _ _ _ -> ())
     where
         stop _ _ s =
@@ -386,3 +391,18 @@ lhSWHNFHalter = mkSimpleHalter (const ()) (\_ _ _ -> ()) stop (\_ _ _ _ -> ())
                 True -> return Accept
                 False -> return Continue
 
+-- | Blocks floating point values from being given NaN as value
+data NaNInfBlockSimplifier = NaNInfBlockSimplifier
+
+instance Simplifier NaNInfBlockSimplifier where
+    simplifyPC _ s pc =
+        let
+            ty_bool = tyBool (known_values s)
+            
+            is = filter (\(Id _ t) -> t == TyLitFloat || t == TyLitDouble) $ varIds pc
+            nan_pc = map (\i@(Id _ t) -> ExtCond (App (Prim IsNaN (TyFun t ty_bool)) (Var i)) False) is
+            not_inf_pc = map (\i@(Id _ t) -> ExtCond (App (Prim IsInfinite (TyFun t ty_bool)) (Var i)) False) is
+        in
+        pc:nan_pc ++ not_inf_pc
+    
+    reverseSimplification _ _ _ m = m

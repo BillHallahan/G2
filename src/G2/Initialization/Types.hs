@@ -3,25 +3,35 @@
 
 module G2.Initialization.Types ( SimpleState (..)
                                , SimpleStateM (..)
+                               , NameMap
+                               , TypeNameMap
                                , runSimpleStateM
                                , evalSimpleStateM
                                , execSimpleStateM
                                , putKnownValues ) where
 
 import qualified Control.Monad.State.Lazy as SM
+import qualified Data.HashMap.Lazy as HM
 
 import qualified G2.Language as L
+import qualified G2.Language.TyVarEnv as TV
 import G2.Language.AST
 import G2.Language.Monad
 import G2.Language.Syntax
+import G2.Translation.TransTypes
 
-data SimpleState = SimpleState { expr_env :: L.ExprEnv
-                               , type_env :: L.TypeEnv
-                               , name_gen :: L.NameGen
-                               , known_values :: L.KnownValues
-                               , type_classes :: L.TypeClasses
+data SimpleState = SimpleState { expr_env :: !L.ExprEnv
+                               , type_env :: !L.TypeEnv
+                               , name_gen :: !L.NameGen
+                               , handles :: !(HM.HashMap Name L.Handle)
+                               , known_values :: !L.KnownValues
+                               , type_classes :: !L.TypeClasses
+                               , families :: !L.Families
                                , rewrite_rules :: ![L.RewriteRule]
-                               , exports :: [Name] } deriving (Eq, Show, Read)
+                               , exports :: ![Name]
+
+                               , name_map :: !NameMap
+                               , type_name_map :: !TypeNameMap } deriving (Eq, Show, Read)
 
 newtype SimpleStateM a = SimpleStateM { unSM :: (SM.State SimpleState a) } deriving (Applicative, Functor, Monad)
 
@@ -45,6 +55,8 @@ instance ExState SimpleState SimpleStateM where
 
     typeClasses = return . type_classes =<< SM.get
     putTypeClasses = rep_type_classesM
+
+    tyVarEnv = return . (\_ -> TV.empty) =<< SM.get
 
 runSimpleStateM :: SimpleStateM a -> SimpleState -> (a, SimpleState)
 runSimpleStateM (SimpleStateM s) s' = SM.runState s s'
@@ -87,7 +99,9 @@ instance ASTContainer SimpleState Expr where
 
 instance ASTContainer SimpleState Type where
     containedASTs s =
-        containedASTs (expr_env s) ++ containedASTs (type_env s) ++ containedASTs  (rewrite_rules s)
+        containedASTs (expr_env s) ++ containedASTs (type_env s) ++ containedASTs (families s) ++ containedASTs  (rewrite_rules s)
     modifyContainedASTs f s = s { expr_env = modifyContainedASTs f (expr_env s)
                                 , type_env = modifyContainedASTs f (type_env s)
+                                , families = modifyContainedASTs f (families s)
+                                , handles = modifyContainedASTs f (handles s)
                                 , rewrite_rules = modifyContainedASTs f (rewrite_rules s) }

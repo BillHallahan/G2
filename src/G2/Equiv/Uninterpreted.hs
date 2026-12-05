@@ -1,0 +1,130 @@
+{-# LANGUAGE  FlexibleContexts, OverloadedStrings #-}
+
+
+module G2.Equiv.Uninterpreted where
+
+import G2.Language
+import qualified G2.Language.ExprEnv as E
+import Data.Maybe
+import qualified Data.Foldable as F
+import qualified Data.Monoid as DM
+import qualified Data.HashMap.Lazy as HM
+import qualified Data.HashSet as HS
+import qualified Data.Text as T
+
+-- | Find variables that don't have binding and adjust the epxression environment to treat them as symbolic 
+addFreeVarsAsSymbolic :: ExprEnv -> ExprEnv 
+addFreeVarsAsSymbolic eenv = let xs = freeVars eenv eenv 
+                             in F.foldl' (flip E.insertSymbolic) eenv xs 
+
+-- we want to modify the rewrite-rules passed in checkrule and then apply subvars to the rule 
+addFreeTypes :: (ASTContainer c Expr, ASTContainer c Type, ASTContainer t Expr, ASTContainer t Type) => c -> State t -> NameGen -> (c, State t, NameGen) 
+addFreeTypes c s@(State {type_env = tenv, tyvar_env = tvnv }) ng =
+    let 
+        (tenv', ng') = freeTypesToTypeEnv (freeTypes tenv s) ng
+        tenv'' = HM.union tenv tenv'
+        free_dc = HS.toList $ freeDC tenv'' s
+        m = dataConMapping free_dc
+        s' = subVars m s
+        c' = subVars m c
+        n_te = addDataCons tvnv tenv'' free_dc
+    in (c', s' { type_env = n_te }, ng')
+
+allDC :: ASTContainer t Expr => t -> HS.HashSet DataCon
+allDC = evalASTs allDC' 
+
+allDC' :: Expr -> HS.HashSet DataCon
+allDC' e = case e of 
+    Data dc -> HS.singleton dc
+    Case _ _ _ as ->
+            HS.fromList $ mapMaybe (\(Alt am _) -> case am of 
+                                                        DataAlt dc _ -> Just dc
+                                                        _ -> Nothing) as 
+    _ -> HS.empty
+
+freeDC :: ASTContainer e Expr => TypeEnv -> e -> HS.HashSet DataCon
+freeDC typeEnv e =
+    let al = allDC e
+        inTEnv = HS.map (\(DataCon n _ _ _) -> n)
+               . HS.fromList
+               . concatMap dataCon
+               . HM.elems $ typeEnv in
+    HS.filter (\(DataCon n _ _ _) -> not (HS.member n inTEnv)) al
+
+allTypes :: ASTContainer t Type => t -> [(Name, Kind)]
+allTypes = evalASTs allTypes' 
+
+allTypes' :: Type -> [(Name, Kind)]
+allTypes' t = case t of 
+        TyCon n k -> [(n,k)]
+        _ -> []
+
+freeTypes :: ASTContainer t Type => TypeEnv -> t -> [(Name, Kind)]
+freeTypes typeEnv t = HM.toList $ HM.difference (HM.fromList $ allTypes t) typeEnv 
+
+-- | we getting "free" typesnames and insert it into the TypeEnv with a "uninterprted" dataCons 
+-- Uninterpreted means there are potentially unlimited amount of datacons for a free type
+freeTypesToTypeEnv :: [(Name,Kind)] -> NameGen -> (TypeEnv, NameGen)
+freeTypesToTypeEnv nks ng = 
+    let (adts, ng') = mapNG freeTypesToTypeEnv' nks ng 
+    in  (HM.fromList adts, ng') 
+
+freeTypesToTypeEnv' :: (Name, Kind) -> NameGen -> ( (Name, AlgDataTy), NameGen)
+freeTypesToTypeEnv' (n,k) ng =
+    let (bids, ng') = freshIds (argumentTypes k) ng 
+        (dcs,ng'') = unknownDC ng' n k bids
+        n_adt = (n, DataTyCon {bound_ids = bids,
+                               data_cons = [dcs],
+                               adt_source = ADTSourceCode,
+                               to_smt = False })
+        in (n_adt, ng'')
+
+unknownDC :: NameGen -> Name -> Kind -> [Id] -> (DataCon, NameGen)
+unknownDC ng n@(Name occn _ _ _) k is =
+    let tc = TyCon n k 
+        tv = map TyVar is
+        ta = F.foldl' TyApp tc tv 
+        ti = TyLitInt `TyFun` ta 
+        tfa = F.foldl' (flip TyForAll) ti is
+        (dc_n, ng') = freshSeededString ("Unknown" DM.<> occn) ng   
+        in (DataCon dc_n tfa is [], ng')
+
+-- | add free Datacons into the TypeEnv at the appriorpate Type)
+addDataCons :: TyVarEnv -> TypeEnv -> [DataCon] -> TypeEnv
+addDataCons tv = F.foldl' (addDataCon tv)
+
+addDataCon :: TyVarEnv -> TypeEnv -> DataCon -> TypeEnv
+addDataCon tv te dc | (TyCon n _):_ <- unTyApp . returnType $ typeOf tv dc = 
+    let dtc = HM.lookup n te
+        adt = case dtc of 
+                   Just dtc'@(DataTyCon { data_cons = dcs }) -> dtc' { data_cons = dc : dcs }
+                   Nothing -> error "addDataCons: cannot find corresponding Name in TypeEnv"
+                   Just _ -> error "addDataCons: Not DataTyCon AlgDataTy found"
+        in HM.insert n adt te 
+addDataCon _ _ _ = error "addDataCon: Type of DataCon had incorrect form"
+
+-- | addMapping will handle classification between the DataCon and Type
+addMapping :: [DataCon] -> ExprEnv -> ExprEnv 
+addMapping dcs ee = F.foldl' addMapping' ee dcs
+
+addMapping' :: ExprEnv -> DataCon -> ExprEnv 
+addMapping' ee dc@(DataCon name _ _ _) = E.insert name (Data dc) ee
+
+
+-- | The translation between GHC and g2 didn't have a matching id for the same occurence name
+-- so we are using brute force by matching the same occurence name 
+
+dataConMapping :: [DataCon] -> HM.HashMap (T.Text, Maybe T.Text) DataCon
+dataConMapping dcs = HM.fromList $ map dataConMapping' dcs 
+
+dataConMapping' :: DataCon -> ((T.Text, Maybe T.Text ), DataCon)
+dataConMapping' dc@(DataCon (Name t mt _ _ ) _ _ _) = ((t,mt), dc)
+
+subVars :: ASTContainer t Expr => HM.HashMap (T.Text, Maybe T.Text) DataCon -> t -> t
+subVars m = modifyASTs (subVars' m) 
+
+subVars' :: HM.HashMap (T.Text, Maybe T.Text) DataCon -> Expr -> Expr
+subVars' m expr@(Var (Id (Name t mt _ _) _ )) = case HM.lookup (t,mt) m of 
+                                                        Just (DataCon n' k u e) -> Data (DataCon n' k u e)
+                                                        Nothing -> expr  
+subVars' _ expr = expr

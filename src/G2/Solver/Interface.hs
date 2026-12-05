@@ -1,10 +1,11 @@
-{-# LANGUAGE FlexibleContexts #-}
-{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE BangPatterns, FlexibleContexts, LambdaCase, MultiParamTypeClasses, OverloadedStrings, TupleSections #-}
 
 module G2.Solver.Interface
-    ( subModel
+    ( Subbed (..)
+    , subModel
     , subVar
     , subVarFuncCall
+    , addFCToExprEnv
     , SMTConverter (..)
     , Solver (..)
     ) where
@@ -15,63 +16,133 @@ import qualified G2.Language.ExprEnv as E
 import G2.Solver.Converters
 import G2.Solver.Solver
 
-import Data.Function
+import qualified Data.Foldable as F
 import qualified Data.List as L
-import Data.Maybe (mapMaybe)
+import Data.Maybe (mapMaybe, isJust, fromJust)
 import qualified Data.HashMap.Lazy as HM
+import qualified Data.Sequence as S
 
-subModel :: State t -> Bindings -> ([Expr], Expr, Maybe FuncCall)
-subModel (State { expr_env = eenv
-                , curr_expr = CurrExpr _ cexpr
-                , assert_ids = ais
-                , type_classes = tc
-                , model = m}) 
-          (Bindings {input_names = inputNames}) = 
+-- | Concrete instantiations of previously (partially) symbolic values.
+data Subbed = Subbed { s_inputs :: [Expr] -- ^ Concrete `inputNames`
+                     , s_output :: Expr -- ^ Concrete `curr_expr`
+                     , s_violated :: Maybe FuncCall -- ^ Concrete `assert_ids`
+                     , s_sym_gens :: S.Seq Expr -- ^ Concrete `sym_gens`
+                     , s_mutvars :: [(Name, MVOrigin, Expr)] -- ^ Concrete symbolic `mutvar_env`
+                     , s_reached_fc_ticks :: [FuncCall] -- ^ Concrete reached_fc
+                     , s_handles :: [(Name, Expr)]
+                     }
+                     deriving Eq
+
+instance ASTContainer Subbed Expr where
+    containedASTs sub =
+           s_inputs sub
+        ++ s_output sub:containedASTs (s_violated sub)
+        ++ containedASTs (s_sym_gens sub)
+        ++ containedASTs (s_mutvars sub)
+        ++ containedASTs (s_reached_fc_ticks sub)
+        ++ containedASTs (s_handles sub)
+    modifyContainedASTs f sub =
+        Subbed { s_inputs = map f (s_inputs sub)
+               , s_output = f (s_output sub)
+               , s_violated = modifyContainedASTs f (s_violated sub)
+               , s_sym_gens = modifyContainedASTs f (s_sym_gens sub)
+               , s_mutvars = modifyContainedASTs f (s_mutvars sub)
+               , s_reached_fc_ticks = modifyContainedASTs f (s_reached_fc_ticks sub)
+               , s_handles = modifyContainedASTs f (s_handles sub) }
+
+instance ASTContainer Subbed Type where
+    containedASTs sub =
+           containedASTs (s_inputs sub)
+        ++ containedASTs (s_output sub)
+        ++ containedASTs (s_violated sub)
+        ++ containedASTs (s_sym_gens sub)
+        ++ containedASTs (s_mutvars sub)
+        ++ containedASTs (s_reached_fc_ticks sub)
+        ++ containedASTs (s_handles sub)
+    modifyContainedASTs f sub =
+        Subbed { s_inputs = modifyContainedASTs f (s_inputs sub)
+               , s_output = modifyContainedASTs f (s_output sub)
+               , s_violated = modifyContainedASTs f (s_violated sub)
+               , s_sym_gens = modifyContainedASTs f (s_sym_gens sub)
+               , s_mutvars = modifyContainedASTs f (s_mutvars sub)
+               , s_reached_fc_ticks = modifyContainedASTs f (s_reached_fc_ticks sub)
+               , s_handles = modifyContainedASTs f (s_handles sub) }
+
+subModel :: State t -> Bindings -> Subbed
+subModel s@(State { expr_env = eenv
+                  , curr_expr = CurrExpr _ cexpr
+                  , model = m
+                  , assert_ids = ais
+                  , type_classes = tc
+                  , sym_gens = gens
+                  , handles = hs
+                  , mutvar_env = mve
+                  , reached_fc_ticks = r_fc
+                  , tyvar_env = tvnv }) 
+          (Bindings {input_names = inputNames }) = 
     let
-        ais' = fmap (subVarFuncCall True m eenv tc) ais
+        ais' = fmap (subVarFuncCall tvnv True m eenv tc) ais
 
         -- We do not inline all Lambdas, because higher order function arguments
         -- get preinserted into the model.
         -- See [Higher-Order Model] in G2.Execution.Reducers
-        is = mapMaybe (\n -> case E.lookup n eenv of
-                                Just e@(Lam _ _ _) -> Just . Var $ Id n (typeOf e)
-                                Just e -> Just e
-                                Nothing -> Nothing) inputNames
+        is = mapMaybe toVars inputNames
+        gs = fmap fromJust . S.filter isJust $ fmap toVars gens
+
+        mv = mapMaybe (\(n, mvi) -> fmap (n, mv_origin mvi,) . toVars . idName $ mv_initial mvi) (HM.toList mve)
+
+        sub = Subbed { s_inputs = is
+                     , s_output = if errorRaised s then Prim Error TyBottom else cexpr
+                     , s_violated = ais'
+                     , s_sym_gens = gs
+                     , s_mutvars = mv
+                     , s_reached_fc_ticks = r_fc
+                     , s_handles = map (\(n, hi) -> (n, Var $ h_start hi)) $ HM.toList hs }
+        
+        sv = subVar tvnv False m eenv tc sub
     in
-    untilEq (simplifyLams . pushCaseAppArgIn) $ subVar False m eenv tc (is, cexpr, ais')
+    stripAllTicks . elimAssume $ untilEq (tyVarSubst tvnv . simplifyLams . pushCaseAppArgIn) sv
     where
+        toVars n = case E.lookup n eenv of
+                                Just e@(Lam _ _ _) -> Just . Var $ Id n (typeOf tvnv e)
+                                Just e -> Just e
+                                Nothing -> Nothing
+
         untilEq f x = let x' = f x in if x == x' then x' else untilEq f x'
 
-subVarFuncCall :: Bool -> Model -> ExprEnv -> TypeClasses -> FuncCall -> FuncCall
-subVarFuncCall inLam em eenv tc fc@(FuncCall {arguments = ars}) =
-    subVar inLam em eenv tc $ fc {arguments = filter (not . isTC tc) ars}
+subVarFuncCall :: TyVarEnv -> Bool -> Model -> ExprEnv -> TypeClasses -> FuncCall -> FuncCall
+subVarFuncCall tv inLam em eenv tc fc@(FuncCall {arguments = ars}) =
+    subVar tv inLam em eenv tc $ fc {arguments = filter (not . isTC tc) ars}
 
-subVar :: (ASTContainer m Expr) => Bool -> Model -> ExprEnv -> TypeClasses -> m -> m
-subVar inLam em eenv tc = modifyContainedASTs (subVar' inLam em eenv tc [])
+subVar :: (ASTContainer m Expr) => TyVarEnv -> Bool -> Model -> ExprEnv -> TypeClasses -> m -> m
+subVar tv inLam em eenv tc = modifyContainedASTs (subVar' tv inLam em eenv tc [])
 
-subVar' :: Bool -> Model -> ExprEnv -> TypeClasses -> [Id] -> Expr -> Expr
-subVar' inLam em eenv tc is v@(Var i@(Id n _))
+subVar' :: TyVarEnv -> Bool -> Model -> ExprEnv -> TypeClasses -> [Id] -> Expr -> Expr
+subVar' tv inLam em eenv tc is v@(Var i@(Id n _))
     | i `notElem` is
     , Just e <- HM.lookup n em =
-        subVar' inLam em eenv tc (i:is) e
+        subVar' tv inLam em eenv tc (i:is) e
     | i `notElem` is
     , Just e <- E.lookup n eenv
+    , let e' = stripAllTicks e
     -- We want to inline a lambda only if inLam is true (we want to inline all lambdas),
     -- or if it's module is Nothing (and its name is likely uninteresting/unknown to the user)
-    , (isExprValueForm eenv e && (notLam e || inLam || nameModule n == Nothing)) || isApp e || isVar e || isLitCase e =
-        subVar' inLam em eenv tc (i:is) e
+    , (isExprValueForm eenv e' && (notLam e' || inLam || nameModule n == Nothing)) || isApp e' || isCase e' || isVar e' || isLitCase tv e' =
+        subVar' tv inLam em eenv tc (i:is) e'
     | otherwise = v
-subVar' inLam mdl eenv tc is cse@(Case e _ _ as) =
-    case subVar' inLam mdl eenv tc is e of
+subVar' tv inLam mdl eenv tc is cse@(Case e _ _ as) =
+    case subVar' tv inLam mdl eenv tc is e of
         Lit l
-            | Just (Alt _ ae) <- L.find (\(Alt (LitAlt l') _) -> l == l') as ->
-                subVar' inLam mdl eenv tc is ae
-        _ -> modifyChildren (subVar' inLam mdl eenv tc is) cse
-subVar' inLam em eenv tc is e = modifyChildren (subVar' inLam em eenv tc is) e
+            | Just (Alt _ ae) <- L.find (\case (Alt (LitAlt l') _) -> l == l'; _ -> False) as ->
+                subVar' tv inLam mdl eenv tc is ae
+            | Just (Alt _ ae) <- L.find (\case (Alt Default _) -> True; _ -> False) as ->
+                subVar' tv inLam mdl eenv tc is ae
+        _ -> modifyChildren (subVar' tv inLam mdl eenv tc is) cse
+subVar' tv inLam em eenv tc is e = modifyChildren (subVar' tv inLam em eenv tc is) e
 
-isApp :: Expr -> Bool
-isApp (App _ _) = True
-isApp _ = False
+isCase :: Expr -> Bool
+isCase (Case {}) = True
+isCase _ = False
 
 notLam :: Expr -> Bool
 notLam (Lam _ _ _) = False
@@ -81,9 +152,9 @@ isVar :: Expr -> Bool
 isVar (Var _) = True
 isVar _ = False
 
-isLitCase :: Expr -> Bool
-isLitCase (Case e _ _ _) = isPrimType (typeOf e)
-isLitCase _ = False
+isLitCase :: TyVarEnv -> Expr -> Bool
+isLitCase tv (Case e _ _ _) = isPrimType (typeOf tv e)
+isLitCase _ _ = False
 
 isTC :: TypeClasses -> Expr -> Bool
 isTC tc (Var (Id _ (TyCon n _))) = isTypeClassNamed n tc
@@ -99,3 +170,22 @@ pushCaseAppArgIn' :: Expr -> Expr
 pushCaseAppArgIn' (App (Case scrut bind t as) v@(Var _)) =
     Case scrut bind t $ map (\(Alt am e) -> Alt am (App e v) ) as
 pushCaseAppArgIn' e = e
+
+addFCToExprEnv :: State t -> State t
+addFCToExprEnv s =
+    let
+        eenv' = F.foldl' go (expr_env s) (concatMap (\(n, fc) -> map (n,) fc) . toListFC $ sym_func_constraints s)
+    in
+    s { expr_env = eenv' }
+    where
+        go eenv (fc_n, fc) 
+            | Var (Id n _) <- fc_ret fc
+            , Just (E.Sym _) <- E.deepLookupConcOrSym n eenv =
+                E.insert n (mkApp $ Var (Id fc_n TyUnknown):fc_args fc) eenv
+            | otherwise = eenv
+
+elimAssume :: ASTContainer c Expr => c -> c
+elimAssume = modifyASTs go
+    where
+        go (Assume _ _ e) = e
+        go e = e

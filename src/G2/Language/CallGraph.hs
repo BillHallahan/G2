@@ -4,7 +4,10 @@ module G2.Language.CallGraph ( CallGraph
                              , calls
                              , calledBy
                              , nameLevels
-                             , reachable ) where
+                             , bottomUpNameLevels
+                             , reachable
+                             , getAllCalledBys
+                             , isFuncNonRecursive ) where
 
 import qualified G2.Language.ExprEnv as E
 import G2.Language.Naming
@@ -47,6 +50,7 @@ nodeName g v = (\(_, n, _) -> n) $ nfv g v
 calls :: Name -> CallGraph -> Maybe [Name]
 calls n g = fmap (\(_, _, ns) -> ns) . fmap (nfv g) $ vert g n
 
+-- | Functions that call named function
 calledBy :: Name -> CallGraph -> [Name]
 calledBy n g = map fst
              . filter ((==) n . snd)
@@ -84,3 +88,30 @@ nameLevels' callers eds =
 
 removeEdgesTo :: [Name] -> [(Name, Name)] -> [(Name, Name)]
 removeEdgesTo ns = filter (\(_, n2) -> n2 `notElem` ns)
+
+-- | Returns:
+-- (1) a list of list of names, where the first list contains functions
+-- that do not call any functions (except themselves), and the nth list, n > 2,
+-- includes functions that call functions in the (n - 1)th list.
+bottomUpNameLevels :: CallGraph -> [[Name]]
+bottomUpNameLevels cg = map (map (nodeName cg)) . map flattenTree $ scc (graph cg)
+    where
+        flattenTree (Node x xs) = x:concatMap flattenTree xs
+
+-- | Get all the methods that call a particular function
+getAllCalledBys :: Name -> CallGraph -> [Name]
+getAllCalledBys n g = 
+    let
+        calledbys = calledBy n g
+    in
+        calledbys ++ concatMap (`getAllCalledBys` g) calledbys
+
+isFuncNonRecursive :: CallGraph -> Name -> Bool
+isFuncNonRecursive g n = 
+    let
+        directFuncs = calls n g
+        reach_funcs = case directFuncs of 
+                        Just a -> concatMap (`reachable` g) a
+                        _ -> []
+    in
+        not (n `elem` reach_funcs)

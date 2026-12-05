@@ -1,4 +1,4 @@
-name: Nebula Plugin
+name: Plugins
 
 on:
   push:
@@ -9,20 +9,18 @@ on:
 jobs:
   build:
 
-    runs-on: ubuntu-20.04
+    runs-on: ubuntu-24.04
 
     strategy:
       matrix:
-        compiler: [ { ghc: '8.2.2', cabal: '3.0' },
-                    { ghc: '8.6.5', cabal: '3.0' },
-                    { ghc: '8.10.7', cabal: '3.6' },
-                    { ghc: '9.0.2', cabal: '3.6' },
-                    { ghc: '9.2.4', cabal: '3.6' },
-                    { ghc: '9.4.4', cabal: '3.6' },
-                    { ghc: '9.6.1', cabal: '3.10' } ]
+        compiler: [ { ghc: '9.4.4', cabal: '3.10' },
+                    { ghc: '9.6.1', cabal: '3.10' },
+                    { ghc: '9.8.4', cabal: '3.10' },
+                    { ghc: '9.10.3', cabal: '3.10' },
+                    { ghc: '9.12.2', cabal: '3.12' } ]
     steps:
     - uses: actions/checkout@v3
-    - uses: haskell/actions/setup@v2
+    - uses: haskell-actions/setup@v2
       id: setup-haskell-cabal
       with:
         ghc-version: ${{ matrix.compiler.ghc }}
@@ -31,21 +29,23 @@ jobs:
     - run: cabal update
     - run: cabal configure --enable-tests -f -support-lh
     - run: cabal freeze
-    - uses: actions/cache@v2
-      with:
-        path: |
-          ${{ steps.setup-haskell-cabal.outputs.cabal-store }}
-          dist-newstyle
-        key: cabal-${{ runner.os }}-${{ matrix.compiler.ghc }}-${{ hashFiles('cabal.project.freeze') }}
-        restore-keys: |
-          cabal-${{ runner.os }}-${{ matrix.compiler.ghc }}-
+    # - uses: actions/cache@v3
+    #   with:
+    #     path: |
+    #       ${{ steps.setup-haskell-cabal.outputs.cabal-store }}
+    #       dist-newstyle
+    #     key: cabal-${{ runner.os }}-${{ matrix.compiler.ghc }}-${{ hashFiles('cabal.project.freeze') }}
+    #     restore-keys: |
+    #       cabal-${{ runner.os }}-${{ matrix.compiler.ghc }}-
 
-    - name: Install Z3
-      uses: pavpanchekha/setup-z3@0.2.0
+    - name: Setup Z3
+      id: z3
+      uses: cda-tum/setup-z3@v1
       with:
-        version: '4.8.17'
-        architecture: 'x64'
-        distribution: 'glibc-2.31'
+        version: 4.15.4
+    
+    - name: Install CVC5
+      run: sudo apt-get install cvc5
    
     - name: Getting custom base
       run: bash base_setup.sh
@@ -54,6 +54,6 @@ jobs:
       run: |
         cabal install --only-dependencies
     - name: Build
-      run: cabal build test-nebula-plugin
+      run: cabal build test-plugin
     - name: Run tests
-      run: cabal run test-nebula-plugin
+      run: cabal run test-plugin

@@ -17,11 +17,14 @@ mkConfigTestIO = do
     return $
         (mkConfigDirect homedir [] M.empty)
             { higherOrderSolver = AllFuncs
-            , timeLimit = 150
+            , timeLimit = 180
+            , smt_timeout = 20
             -- , baseInclude = [ "./base-4.9.1.0/Control/Exception/"
             --                 , "./base-4.9.1.0/" ]
             , base = baseSimple homedir
-            , extraDefaultMods = [] }
+            , extraDefaultMods = []
+            , print_output = False 
+            }
 
 mkConfigTestWithSetIO :: IO Config
 mkConfigTestWithSetIO = mkConfigTestWithMapIO
@@ -29,9 +32,49 @@ mkConfigTestWithSetIO = mkConfigTestWithMapIO
 mkConfigTestWithMapIO :: IO Config
 mkConfigTestWithMapIO = do
     config <- mkConfigTestIO
-    homedir <- getHomeDirectory
     return $ config { base = base config }
 
+mkConfigTestWithSMTStringsIO :: IO Config
+mkConfigTestWithSMTStringsIO = do
+    config <- mkConfigTestIO
+    return $ config { smt_strings = UseSMTStrings, smt = [ConCVC5] }
+
+mkConfigTestWithQuantifiedSMTStringsIO :: IO Config
+mkConfigTestWithQuantifiedSMTStringsIO = do
+    config <- mkConfigTestIO
+    return $ config { smt_strings = UseSMTStrings
+                    , quantified_smt_strings = UseQuantifiers
+                    , smt_discard_on_unknown = DiscardUnknown }
+
+mkConfigTestWithLambdaSMTStringsIO :: IO Config
+mkConfigTestWithLambdaSMTStringsIO = do
+    config <- mkConfigTestIO
+    return $ config { smt_strings = UseSMTStrings, using_smt_lams = UseSMTLams }
+
+mkConfigTestWithLitTablesSMTStringsIO :: IO Config
+mkConfigTestWithLitTablesSMTStringsIO = do
+    config <- mkConfigTestIO
+    return $ config { smt_strings = UseSMTStrings
+                    , using_smt_lams = UseSMTLams
+                    , literal_tables = UseLiteralTables }
+
+mkConfigTestWithSMTListsIO :: IO Config
+mkConfigTestWithSMTListsIO = do
+    config <- mkConfigTestIO
+    return $ config { smt_prim_lists = UseSMTSeq True True, smt_tuples = UseSMTDC }
+
+mkConfigTestWithLambdaSMTListsIO :: IO Config
+mkConfigTestWithLambdaSMTListsIO = do
+    config <- mkConfigTestIO
+    return $ config { smt_prim_lists = UseSMTSeq True True, using_smt_lams = UseSMTLams, smt_tuples = UseSMTDC }
+
+mkConfigTestWithLitTablesSMTListsIO :: IO Config
+mkConfigTestWithLitTablesSMTListsIO = do
+    config <- mkConfigTestIO
+    return $ config { smt_prim_lists = UseSMTSeq True True
+                    , using_smt_lams = UseSMTLams
+                    , smt_tuples = UseSMTDC
+                    , literal_tables = UseLiteralTables }
 
 eqIgT :: Expr -> Expr -> Bool
 eqIgT (Var n) (Var n') = eqIgIds n n'
@@ -39,7 +82,7 @@ eqIgT (Lit c) (Lit c') = c == c'
 eqIgT (Prim p _) (Prim p' _) = p == p'
 eqIgT (Lam _ n e) (Lam _ n' e') = eqIgIds n n' && e `eqIgT` e'
 eqIgT (App e1 e2) (App e1' e2') = e1 `eqIgT` e1' && e2 `eqIgT` e2'
-eqIgT (Data (DataCon n _)) (Data (DataCon n' _)) = eqIgNames n n'
+eqIgT (Data (DataCon n _ _ _)) (Data (DataCon n' _ _ _)) = eqIgNames n n'
 eqIgT (Type _) (Type _)= True
 eqIgT _ _ = False
 
@@ -56,21 +99,21 @@ typeNameIs (TyApp t _) s = typeNameIs t s
 typeNameIs _ _ = False
 
 dcHasName :: T.Text -> Expr -> Bool
-dcHasName s (Data (DataCon n _)) = s == nameOcc n
+dcHasName s (Data (DataCon n _ _ _)) = s == nameOcc n
 dcHasName _ _ = False
 
 isBool :: Expr -> Bool
-isBool (Data (DataCon _ (TyCon (Name "Bool" _ _ _) _))) = True
+isBool (Data (DataCon _ (TyCon (Name "Bool" _ _ _) _) _ _)) = True
 isBool _ = False
 
 dcInAppHasName :: T.Text -> Expr -> Int -> Bool
-dcInAppHasName s (Data (DataCon n _)) 0 = s == nameOcc n
+dcInAppHasName s (Data (DataCon n _ _ _)) 0 = s == nameOcc n
 dcInAppHasName s (App a _) n = dcInAppHasName s a (n - 1)
 dcInAppHasName _ _ _ = False
 
 buriedDCName :: T.Text -> Expr -> Bool
 buriedDCName s (App a _) = buriedDCName s a
-buriedDCName s (Data (DataCon n _)) = s == nameOcc n
+buriedDCName s (Data (DataCon n _ _ _)) = s == nameOcc n
 buriedDCName _ _ = False
 
 appNthArgIs :: Expr -> (Expr -> Bool) -> Int -> Bool
@@ -96,11 +139,11 @@ isIntT :: Type -> Bool
 isIntT (TyCon (Name "Int" _ _ _) _) = True
 isIntT _ = False
 
-isDouble :: Expr -> (Rational -> Bool) -> Bool
+isDouble :: Expr -> (Double -> Bool) -> Bool
 isDouble (App _ (Lit (LitDouble x))) f = f x
 isDouble _ _ = False
 
-isFloat :: Expr -> (Rational -> Bool) -> Bool
+isFloat :: Expr -> (Float -> Bool) -> Bool
 isFloat (Lit (LitFloat x)) f = f x
 isFloat (App _ (Lit (LitFloat x))) f = f x
 isFloat _ _ = False
@@ -122,12 +165,8 @@ getIntB :: Expr -> (Integer -> Bool) -> Bool
 getIntB e = getInt e False
 
 getBoolB :: Expr -> (Bool -> Bool) -> Bool
-getBoolB (Data (DataCon n _)) f = f (nameOcc n == "True")
+getBoolB (Data (DataCon n _ _ _)) f = f (nameOcc n == "True")
 getBoolB _ _ = False
-
-isApp :: Expr -> Bool
-isApp (App _ _) = True
-isApp _ = False
 
 isError :: Expr -> Bool
 isError (Prim Error _) = True

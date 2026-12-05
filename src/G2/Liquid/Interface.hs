@@ -46,6 +46,7 @@ import qualified G2.Language.ExprEnv as E
 
 import G2.Execution
 
+import G2.Initialization.FpToRational
 import G2.Initialization.MkCurrExpr
 
 import G2.Liquid.AddCFBranch
@@ -78,13 +79,19 @@ import Control.Monad.Extra
 import Control.Monad.IO.Class
 import qualified Control.Monad.State as SM
 import Data.List
+import qualified Data.Foldable as F
 import qualified Data.HashSet as S
 import qualified Data.HashMap.Lazy as HM
 import qualified Data.Map as M
 import qualified Data.Text as T
 import qualified Data.Text.IO as TI
 
+import G2.Initialization.KnownValues
 import G2.Language.Monad
+import G2.Language.Support (Bindings(input_coercion))
+import qualified G2.Language.TyVarEnv as TV
+import G2.Initialization.MkCurrExpr (CurrExprRes(symbolic_type_ids))
+import G2.Config.Config (Config(smt_discard_on_unknown))
 
 data LHReturn = LHReturn { calledFunc :: FuncInfo
                          , violating :: Maybe FuncInfo
@@ -99,7 +106,7 @@ data FuncInfo = FuncInfo { func :: T.Text
 -- attempt to find counterexamples to the functions liquid type
 findCounterExamples :: [FilePath] -> [FilePath] -> T.Text -> Config -> LHConfig -> IO (([ExecRes AbstractedInfo], Bindings), Lang.Id)
 findCounterExamples proj fp entry config lhconfig = do
-    let config' = config { mode = Liquid }
+    let config' = config { mode = Liquid, fp_handling = RationalFP }
 
     lh_config <- getOpts []
 
@@ -109,73 +116,75 @@ findCounterExamples proj fp entry config lhconfig = do
                   Right g_c -> g_c
                   Left e -> error $ "ERROR OCCURRED IN LIQUIDHASKELL\n" ++ show e
 
-    tgt_trans <- translateLoaded proj fp (simplTranslationConfig { simpl = False }) config'
+    mb_mod_ex_g2 <- translateLoaded proj fp (simplTranslationConfig { simpl = False }) config'
 
-    runLHCore entry tgt_trans ghci' config' lhconfig
+    runLHCore entry mb_mod_ex_g2 ghci' config' lhconfig
 
 runLHCore :: T.Text
-          -> (Maybe T.Text, ExtractedG2)
+          -> ([Maybe T.Text], ExtractedG2, NameMap, TypeNameMap)
           -> [GhcInfo]
           -> Config
           -> LHConfig
           -> IO (([ExecRes AbstractedInfo], Bindings), Lang.Id)
-runLHCore entry (mb_modname, exg2) ghci config lhconfig = do
+runLHCore entry mb_modname_exg2 ghci config lhconfig = do
     LiquidData { ls_state = final_st
                , ls_bindings = bindings
                , ls_id = ifi
                , ls_counterfactual_name = cfn
-               , ls_memconfig = pres_names } <- liquidStateWithCall entry (mb_modname, exg2) ghci config lhconfig mempty
+               , ls_memconfig = pres_names } <- liquidStateWithCall entry mb_modname_exg2 ghci config lhconfig mempty
 
     SomeSolver solver <- initSolver config
-    let simplifier = IdSimplifier
+    let simplifier = NaNInfBlockSimplifier :>> FloatSimplifier :>> ArithSimplifier
 
-    let (red, hal, ord) = lhReducerHalterOrderer config lhconfig solver simplifier entry mb_modname cfn final_st
-    (exec_res, final_bindings) <- SM.evalStateT (runLHG2 config red hal ord solver simplifier pres_names ifi final_st bindings) (mkPrettyGuide ())
+    let (red, hal, ord) = lhReducerHalterOrderer config lhconfig solver simplifier entry (nameModule $ idName ifi) cfn final_st
+    (exec_res, final_bindings) <- SM.evalStateT (runLHG2 config red hal ord solver simplifier pres_names ifi final_st bindings) (initReducerStatePG $ mkPrettyGuide ())
 
     close solver
 
     return ((exec_res, final_bindings), ifi)
 
 {-# INLINE liquidStateWithCall #-}
-liquidStateWithCall :: T.Text -> (Maybe T.Text, ExtractedG2)
-                      -> [GhcInfo]
-                      -> Config
-                      -> LHConfig
-                      -> MemConfig
-                      -> IO LiquidData
-liquidStateWithCall entry (mb_modname, exg2) ghci config lhconfig memconfig =
-    liquidStateWithCall' entry (mb_modname, exg2) ghci config lhconfig memconfig (mkCurrExpr Nothing Nothing) mkArgTys
+liquidStateWithCall :: T.Text
+                    -> ([Maybe T.Text], ExtractedG2, NameMap, TypeNameMap)
+                    -> [GhcInfo]
+                    -> Config
+                    -> LHConfig
+                    -> MemConfig
+                    -> IO LiquidData
+liquidStateWithCall entry mb_modname_exg2 ghci config lhconfig memconfig =
+    liquidStateWithCall' entry mb_modname_exg2 ghci config lhconfig memconfig (mkCurrExpr TV.empty Nothing Nothing) (mkArgTys config TV.empty)
 
 {-# INLINE liquidStateWithCall' #-}
-liquidStateWithCall' :: T.Text -> (Maybe T.Text, ExtractedG2)
-                       -> [GhcInfo]
-                       -> Config
-                       -> LHConfig
-                       -> MemConfig
-                       -> (Lang.Id -> MkCurrExpr)
-                       -> (Lang.Expr -> MkArgTypes)
-                       -> IO LiquidData
-liquidStateWithCall' entry (mb_m, exg2) ghci config lhconfig memconfig mkCurr argTys = do
-    let simp_s = initSimpleState exg2
+liquidStateWithCall' :: T.Text
+                     -> ([Maybe T.Text], ExtractedG2, NameMap, TypeNameMap)
+                     -> [GhcInfo]
+                     -> Config
+                     -> LHConfig
+                     -> MemConfig
+                     -> (Lang.Id -> MkCurrExpr)
+                     -> (Lang.Expr -> MkArgTypes)
+                     -> IO LiquidData
+liquidStateWithCall' entry (mb_m, exg2, nm, tnm) ghci config lhconfig memconfig mkCurr argTys = do
+    let simp_s = initSimpleState exg2 nm tnm
     liquidStateFromSimpleStateWithCall' simp_s ghci entry mb_m config lhconfig memconfig mkCurr argTys
 
 {-# INLINE liquidStateFromSimpleStateWithCall #-}
 liquidStateFromSimpleStateWithCall :: SimpleState
                                    -> [GhcInfo]
                                    -> T.Text
-                                   -> Maybe T.Text
+                                   -> [Maybe T.Text]
                                    -> Config
                                    -> LHConfig
                                    -> MemConfig
                                    -> IO LiquidData
 liquidStateFromSimpleStateWithCall simp_s ghci entry mb_m config lhconfig memconfig =
-    liquidStateFromSimpleStateWithCall' simp_s ghci entry mb_m config lhconfig memconfig (mkCurrExpr Nothing Nothing) mkArgTys
+    liquidStateFromSimpleStateWithCall' simp_s ghci entry mb_m config lhconfig memconfig (mkCurrExpr TV.empty Nothing Nothing) (mkArgTys config TV.empty)
 
 {-# INLINE liquidStateFromSimpleStateWithCall' #-}
 liquidStateFromSimpleStateWithCall' :: SimpleState
                                     -> [GhcInfo]
                                     -> T.Text
-                                    -> Maybe T.Text
+                                    -> [Maybe T.Text]
                                     -> Config
                                     -> LHConfig
                                     -> MemConfig
@@ -184,11 +193,11 @@ liquidStateFromSimpleStateWithCall' :: SimpleState
                                     -> IO LiquidData
 liquidStateFromSimpleStateWithCall' simp_s ghci entry mb_m config lhconfig memconfig mkCurr argTys = do
     let (simp_s', ph_tyvars) = if add_tyvars lhconfig
-                                  then fmap Just $ addTyVarsEEnvTEnv simp_s
+                                  then fmap Just $ addTyVarsEEnvTEnv TV.empty simp_s
                                   else (simp_s, Nothing)
         (s, i, bindings') = initStateFromSimpleStateWithCall simp_s' True entry mb_m mkCurr argTys config
     
-    fromLiquidReadyState s i bindings' ghci ph_tyvars lhconfig memconfig
+    fromLiquidReadyState s i bindings' ghci ph_tyvars lhconfig memconfig config
 
 {-# INLINE fromLiquidReadyState #-}
 fromLiquidReadyState :: State ()
@@ -198,11 +207,20 @@ fromLiquidReadyState :: State ()
                      -> Maybe PhantomTyVars
                      -> LHConfig
                      -> MemConfig
+                     -> Config
                      -> IO LiquidData
-fromLiquidReadyState init_state ifi bindings ghci ph_tyvars lhconfig memconfig = do
-    let (init_state', bindings') = (markAndSweepPreserving (reqNames init_state `mappend` memconfig) init_state bindings)
-        cleaned_state = init_state' { type_env = type_env init_state } 
-    fromLiquidNoCleaning cleaned_state ifi bindings' ghci ph_tyvars lhconfig memconfig
+fromLiquidReadyState init_state ifi bindings ghci ph_tyvars lhconfig memconfig config = do
+    let init_state' = (markAndSweepPreserving (reqNames init_state `mappend` memconfig) init_state bindings)
+        use_lams = using_smt_lams config == UseSMTLams && ConZ3 `elem` smt config
+        use_lts = literal_tables config == UseLiteralTables
+        cleaned_state = init_state' { type_env = type_env init_state }
+
+        cleaned_state' = cleaned_state { known_values = recalcSmtStringFuncs
+                                                            (expr_env cleaned_state)
+                                                            (known_values cleaned_state)
+                                                            use_lams
+                                                            use_lts }
+    fromLiquidNoCleaning cleaned_state ifi bindings ghci ph_tyvars lhconfig memconfig
 
 data LiquidReadyState = LiquidReadyState { lr_state :: LHState
                                          , lr_binding :: Bindings
@@ -212,7 +230,7 @@ data LiquidReadyState = LiquidReadyState { lr_state :: LHState
 
 data LiquidData = LiquidData { ls_state :: State LHTracker
                              , ls_bindings :: Bindings
-                             , ls_id :: Lang.Id
+                             , ls_id :: Lang.Id -- ^ Function being symbolically executed
                              , ls_counterfactual_name :: CounterfactualName
                              , ls_counterfactual_funcs :: S.HashSet Name
                              , ls_measures :: Measures
@@ -224,10 +242,10 @@ data LiquidData = LiquidData { ls_state :: State LHTracker
 cleanReadyState :: LiquidReadyState -> MemConfig -> LiquidReadyState
 cleanReadyState lrs@(LiquidReadyState { lr_state = lhs@(LHState { state = s }), lr_binding = b }) memconfig =
     let
-        (s', b') = (markAndSweepPreserving (reqNames s `mappend` memconfig) s b)
+        s' = (markAndSweepPreserving (reqNames s `mappend` memconfig) s b)
         s'' = s' { type_env = type_env s }
     in
-    lrs { lr_state = lhs { state = s'' }, lr_binding = b' }
+    lrs { lr_state = lhs { state = s'' }, lr_binding = b }
 
 fromLiquidNoCleaning :: State ()
                      -> Lang.Id
@@ -345,21 +363,30 @@ processLiquidReadyStateWithCall lrs@(LiquidReadyState { lr_state = lhs@(LHState 
                                                       , lr_binding = bindings})
                                                                 ghci f m_mod config lhconfig memconfig = do
 
-    let (ie, _) = case findFunc f m_mod (expr_env s) of
+    let (ie, _) = case findFunc (tyvar_env s) f [m_mod] (expr_env s) of
                           Left ie' -> ie'
                           Right errs -> error errs
 
-        (ce, is, f_i, ng') = mkCurrExpr Nothing Nothing ie (type_classes s) (name_gen bindings)
-                                      (expr_env s) (type_env s) (deepseq_walkers bindings) (known_values s) config
+        CurrExprRes { ce_expr = ce
+                    , fixed_in = f_i
+                    , symbolic_value_ids = val_is
+                    , symbolic_type_ids = ty_is
+                    , in_coercion = m_c
+                    , mkce_namegen = ng' } = mkCurrExpr (tyvar_env s) Nothing Nothing ie (type_classes s) (name_gen bindings)
+                                      (expr_env s) (type_env s) (known_values s) config
 
-        lhs' = lhs { state = s { expr_env = foldr E.insertSymbolic (expr_env s) is
+        lhs' = lhs { state = s { expr_env = foldr E.insertSymbolic (expr_env s) val_is
+                               , tyvar_env = foldr TV.insertSymbolic (tyvar_env s) ty_is
                                , curr_expr = CurrExpr Evaluate ce }
                    }
-        (lhs'', bindings') = execLHStateM (addLHTCCurrExpr) lhs' (bindings { name_gen = ng' })
+        (lhs'', bindings') = execLHStateM addLHTCCurrExpr lhs' (bindings { name_gen = ng' })
+        -- The LiquidHaskell spec conversion uses floating point by default, so we need to substitute if using rationals.
+        lhs''' = if fp_handling config == RationalFP then substRational lhs'' else lhs''
 
-        lrs' = lrs { lr_state = lhs''
+        lrs' = lrs { lr_state = lhs'''
                    , lr_binding = bindings' { fixed_inputs = f_i
-                                            , input_names = map idName is
+                                            , input_names = map idName $ ty_is ++ val_is
+                                            , input_coercion = m_c
                                             }
                    }
 
@@ -368,8 +395,8 @@ processLiquidReadyStateWithCall lrs@(LiquidReadyState { lr_state = lhs@(LHState 
 runLHG2 :: (MonadIO m, Solver solver, Simplifier simplifier)
         => Config
         -> SomeReducer m LHTracker
-        -> SomeHalter m LHTracker
-        -> SomeOrderer LHTracker
+        -> SomeHalter m (ExecRes LHTracker) LHTracker
+        -> SomeOrderer m (ExecRes LHTracker) LHTracker
         -> solver
         -> simplifier
         -> MemConfig
@@ -378,8 +405,7 @@ runLHG2 :: (MonadIO m, Solver solver, Simplifier simplifier)
         -> Bindings
         -> m ([ExecRes AbstractedInfo], Bindings)
 runLHG2 config red hal ord solver simplifier pres_names init_id final_st bindings = do
-    let only_abs_st = addTicksToDeepSeqCases (deepseq_walkers bindings) final_st
-    (ret, final_bindings) <- runG2WithSomes red hal ord solver simplifier pres_names only_abs_st bindings
+    (ret, _, final_bindings) <- runG2WithSomes red hal ord noAnalysis solver simplifier pres_names final_st bindings
 
     let ret' = onlyMinimalStates ret
 
@@ -415,7 +441,7 @@ cleanupResults solver simplifier config init_id init_state bindings ers = do
           map (\er@(ExecRes { final_state = s }) ->
                 (er { final_state =
                               s {track = 
-                                    mapAbstractedInfoFCs (subVarFuncCall True (model s) (expr_env init_state) (type_classes s))
+                                    mapAbstractedInfoFCs (subVarFuncCall (tyvar_env s) True (model s) (expr_env init_state) (type_classes s))
                                     $ track s
                                 }
                     })) ers5
@@ -430,48 +456,49 @@ lhReducerHalterOrderer :: (MonadIO m, Solver solver, Simplifier simplifier)
                        -> Maybe T.Text
                        -> CounterfactualName
                        -> State t
-                       -> ( SomeReducer (SM.StateT PrettyGuide m) LHTracker
-                          , SomeHalter (SM.StateT PrettyGuide m) LHTracker
-                          , SomeOrderer LHTracker)
+                       -> ( SomeReducer (SM.StateT (ReducerState LHTracker) m) LHTracker
+                          , SomeHalter (SM.StateT (ReducerState LHTracker) m) (ExecRes LHTracker) LHTracker
+                          , SomeOrderer (SM.StateT (ReducerState LHTracker) m) (ExecRes LHTracker) LHTracker)
 lhReducerHalterOrderer config lhconfig solver simplifier entry mb_modname cfn st =
     let
-
-        share = sharing config
-
         state_name = Name "state" Nothing 0 Nothing
 
         abs_ret_name = Name "abs_ret" Nothing 0 Nothing
 
-        non_red = nonRedPCRed .|. nonRedPCRedConst
+        non_red = nonRedPCRedNoPrune .|. nonRedPCRedConst
 
-        m_logger = fmap SomeReducer $ getLogger config
+        m_logger = fmap SomeReducer $ getLogger config defPrettyTrack
+
+        lh_std_red = existentialInstRed :== NoProgress .--> lhRed cfn :== Finished --> stdRed config S.empty retReplaceSymbFuncVar solver simplifier
+        strict_red = case strict config of
+                            True -> lh_std_red .~> SomeReducer strictRed
+                            False -> lh_std_red
+        opt_logger_red = case m_logger of
+                            Just logger -> logger .~> strict_red
+                            Nothing -> strict_red
     in
     if higherOrderSolver config == AllFuncs then
-        ( SomeReducer non_red
-            .<~| (SomeReducer (nonRedAbstractReturnsRed <~| taggerRed abs_ret_name))
-            .<~| (case m_logger of
-                  Just logger -> SomeReducer (stdRed share retReplaceSymbFuncVar solver simplifier <~| lhRed cfn <~? existentialInstRed) .<~ logger
-                  Nothing -> SomeReducer (stdRed share retReplaceSymbFuncVar solver simplifier <~| lhRed cfn <~? existentialInstRed))
+        (opt_logger_red .== Finished .-->
+            (taggerRed abs_ret_name :== Finished --> nonRedAbstractReturnsRed) .== Finished .-->
+            SomeReducer non_red
         , SomeHalter
                 (maxOutputsHalter (maxOutputs config)
                   <~> zeroHalter (steps config)
-                  <~> lhAbsHalter entry mb_modname (expr_env st)
+                  <~> lhAbsHalter Nothing entry mb_modname (expr_env st)
                   <~> lhLimitByAcceptedHalter (cut_off lhconfig)
                   <~> switchEveryNHalter (switch_after lhconfig)
                   <~> lhAcceptIfViolatedHalter)
         , SomeOrderer lhLimitByAcceptedOrderer)
     else
-        (SomeReducer (nonRedAbstractReturnsRed <~| taggerRed abs_ret_name)
-            .<~| (SomeReducer (non_red <~| taggerRed state_name))
-            .<~| (case m_logger of
-                  Just logger -> SomeReducer (stdRed share retReplaceSymbFuncVar solver simplifier <~| lhRed cfn <~? existentialInstRed) .<~ logger
-                  Nothing -> SomeReducer (stdRed share retReplaceSymbFuncVar solver simplifier <~| lhRed cfn <~? existentialInstRed))
+        (opt_logger_red .== Finished .-->
+            ((taggerRed state_name :== Finished --> non_red)) .== Finished .-->
+            (taggerRed abs_ret_name :== Finished --> nonRedAbstractReturnsRed)
         , SomeHalter
-            (discardIfAcceptedTagHalter state_name
-              <~> discardIfAcceptedTagHalter abs_ret_name
+            (discardIfAcceptedTagHalter True state_name
+              <~> discardIfAcceptedTagHalter True abs_ret_name
               <~> maxOutputsHalter (maxOutputs config)
               <~> zeroHalter (steps config)
-              <~> lhAbsHalter entry mb_modname (expr_env st)
+              <~> lhAbsHalter Nothing entry mb_modname (expr_env st)
               <~> lhLimitByAcceptedHalter (cut_off lhconfig)
               <~> switchEveryNHalter (switch_after lhconfig)
               <~> lhAcceptIfViolatedHalter)
@@ -569,10 +596,7 @@ reqNames (State { expr_env = eenv
           Lang.namesList (filter (\(Name _ m _ _) -> m == Just "Data.Set.Internal") (E.keys eenv))
     in
     MemConfig { search_names = ns
-              , pres_func = pf }
-    where
-        pf _ (Bindings { deepseq_walkers = dsw }) a =
-            S.fromList . map idName . M.elems $ M.filterWithKey (\n _ -> n `S.member` a) dsw
+              , pres_func = \_ _ _ -> S.empty }
 
 printLHOut :: Lang.Id -> [ExecRes AbstractedInfo] -> IO ()
 printLHOut entry =
@@ -628,10 +652,11 @@ parseLHOut entry (ExecRes { final_state = s
                           , violated = ais}) =
   let
       called = funcCallToFuncInfo  (printHaskell s)
+             . inlineVars (expr_env s)
              $ FuncCall { funcName = idName entry, arguments = inArg, returns = ex}
-      viFunc = fmap (parseLHFuncTuple s) ais
+      viFunc = fmap (parseLHFuncTuple s) $ inlineVars (expr_env s) ais
 
-      abstr = map (parseLHFuncTuple s) . map abstract . abs_calls $ track s
+      abstr = map (parseLHFuncTuple s) . inlineVars (expr_env s) . map abstract . abs_calls $ track s
   in
   LHReturn { calledFunc = called
            , violating = viFunc
@@ -672,10 +697,10 @@ lhStateToCE (ExecRes { final_state = State { track = t } })
 parseLHFuncTuple :: State t -> FuncCall -> FuncInfo
 parseLHFuncTuple s (FuncCall {funcName = n, arguments = ars, returns = out}) =
     let
-        t = case fmap typeOf $ E.lookup n (expr_env s) of
+        t = case fmap (typeOf (tyvar_env s)) $ E.lookup n (expr_env s) of
                   Just t' -> t'
                   Nothing -> error $ "Unknown type for abstracted function " ++ show n
     in
     FuncInfo { func = nameOcc n
-             , funcArgs = printHaskell s (foldl' App (Var (Id n t)) ars)
+             , funcArgs = printHaskell s (F.foldl' App (Var (Id n t)) ars)
              , funcReturn = printHaskell s out }

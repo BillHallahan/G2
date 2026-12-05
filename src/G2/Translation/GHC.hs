@@ -6,7 +6,9 @@ module G2.Translation.GHC ( module GHC
                           , module GHC.Core
                           , module GHC.Core.Class
                           , module GHC.Core.Coercion
+                          , module GHC.Core.Coercion.Axiom
                           , module GHC.Core.DataCon
+                          , module GHC.Core.FamInstEnv
                           , module GHC.Core.InstEnv
                           , module GHC.Core.TyCo.Rep
                           , module GHC.Core.TyCon
@@ -14,6 +16,12 @@ module G2.Translation.GHC ( module GHC
                           , module GHC.Data.Pair
                           , module GHC.Driver.Main
                           , module GHC.Driver.Session
+-- 
+#if __GLASGOW_HASKELL__ == 900 && __GLASGOW_HASKELL_PATCHLEVEL1__ == 2
+                          , module GHC.Driver.Types
+#else
+                          , module GHC.Types.SourceError
+#endif
                           , module GHC.Iface.Tidy
                           , module GHC.Paths
                           , module GHC.Types.Avail
@@ -40,8 +48,14 @@ module G2.Translation.GHC ( module GHC
 #if MIN_VERSION_GLASGOW_HASKELL(9,3,0,0)
                           , module GHC.Driver.Config.Tidy
 #endif
+#if MIN_VERSION_GLASGOW_HASKELL(9,5,0,0)
+#else
+                          , module GHC.Unit.Module.Name
+#endif
+#if MIN_VERSION_GLASGOW_HASKELL(9,8,0,0)
+                          , module GHC.Utils.Word64
+#endif
                           ) where
-
 import GHC
 import GHC.Core ( Alt (..)
                 , AltCon (..)
@@ -61,7 +75,9 @@ import GHC.Core ( Alt (..)
                 , bindersOf)
 import GHC.Core.Class (classAllSelIds, className, classSCTheta, classTyVars)
 import GHC.Core.Coercion
+import GHC.Core.Coercion.Axiom
 import GHC.Core.DataCon
+import GHC.Core.FamInstEnv hiding (pprFamInst)
 import GHC.Core.InstEnv
 import GHC.Core.TyCo.Rep
 import GHC.Core.TyCon
@@ -69,6 +85,11 @@ import GHC.Data.FastString
 import GHC.Data.Pair
 import GHC.Driver.Main
 import GHC.Driver.Session
+#if __GLASGOW_HASKELL__ == 900 && __GLASGOW_HASKELL_PATCHLEVEL1__ == 2
+import GHC.Driver.Types
+#else 
+import GHC.Types.SourceError
+#endif
 import GHC.Iface.Tidy
 import GHC.Paths
 import GHC.Types.Avail
@@ -79,6 +100,15 @@ import GHC.Types.SrcLoc
 import GHC.Types.Unique
 import GHC.Types.Var
 import GHC.Unit.Types
+
+#if MIN_VERSION_GLASGOW_HASKELL(9,8,0,0)
+import GHC.Utils.Word64
+#endif
+
+#if MIN_VERSION_GLASGOW_HASKELL(9,5,0,0)
+#else
+import GHC.Unit.Module.Name
+#endif
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,3,0,0)
 import GHC.Driver.Config.Tidy
@@ -103,10 +133,12 @@ import GHC.Driver.Ways
 
 module G2.Translation.GHC ( module Avail
                           , module Class
+                          , module CoAxiom
                           , module Coercion
                           , module CoreSyn
                           , module DataCon
                           , module DynFlags
+                          , module FamInstEnv
                           , module FastString
                           , module GHC
                           , module GHC.Paths
@@ -115,6 +147,7 @@ module G2.Translation.GHC ( module Avail
                           , module IdInfo
                           , module InstEnv
                           , module Literal
+                          , module Module
                           , module Name
                           , module Pair
                           , module SrcLoc
@@ -126,10 +159,12 @@ module G2.Translation.GHC ( module Avail
 
 import Avail
 import Class (classAllSelIds, className, classSCTheta, classTyVars)
+import CoAxiom
 import Coercion
 import CoreSyn
 import DataCon
 import DynFlags
+import FamInstEnv hiding (pprFamInst)
 import FastString
 import GHC hiding (AnnKeywordId (..), AnnExpr' (..))
 import GHC.Paths
@@ -138,6 +173,7 @@ import HscTypes
 import IdInfo
 import InstEnv
 import Literal
+import Module
 import Name hiding (varName)
 import Pair
 import SrcLoc

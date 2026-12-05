@@ -1,16 +1,21 @@
 {-# LANGUAGE CPP, OverloadedStrings #-}
 
-module G2.Initialization.KnownValues (initKnownValues) where
+module G2.Initialization.KnownValues ( initKnownValues
+                                     , addSmtStringFunc
+                                     , recalcSmtStringFuncs ) where
 
+import G2.Language.AST
 import qualified G2.Language.ExprEnv as E
 import G2.Language.KnownValues
 import G2.Language.Syntax
 import G2.Language.TypeClasses
 import G2.Language.TypeEnv
-import G2.Language.Typing (PresType (..), tyAppCenter, returnType)
+import G2.Language.Typing (tyAppCenter, returnType)
 
 import Data.List
+import qualified Data.HashSet as HS
 import qualified Data.HashMap.Lazy as HM
+import Data.Monoid
 import qualified Data.Text as T
 
 initKnownValues :: E.ExprEnv -> TypeEnv -> TypeClasses -> KnownValues
@@ -21,45 +26,75 @@ initKnownValues eenv tenv tc =
     realT = typeWithStrName tenv "Real"
     eqT = typeWithStrName tenv "Eq"
     ordT = typeWithStrName tenv "Ord"
+
+    type_index = exprWithStrName eenv "typeIndex#"
   in
   KnownValues {
-      tyInt = typeWithStrName tenv "Int"
-    , dcInt = dcWithStrName tenv "Int" "I#"
+      tyCoercion = typeWithStrName tenv "~#" 
+    , dcCoercion = dcWithStrName tenv "~#" "Co"
+    
+    , tyInt = typeWithStrNameInModule tenv "Int" (Just "GHC.Types")
+    , dcInt = dcWithStrNameInModule tenv "Int" "I#" (Just "GHC.Types")
+    , tyFloat = typeWithStrNameInModule tenv "Float" (Just "GHC.Types")
+    , dcFloat = dcWithStrNameInModule tenv "Float" "F#" (Just "GHC.Types")
 
-    , tyFloat = typeWithStrName tenv "Float"
-    , dcFloat = dcWithStrName tenv "Float" "F#"
-
-    , tyDouble = typeWithStrName tenv "Double"
-    , dcDouble = dcWithStrName tenv "Double" "D#"
+    , tyDouble = typeWithStrNameInModule tenv "Double" (Just "GHC.Types")
+    , dcDouble = dcWithStrNameInModule tenv "Double" "D#" (Just "GHC.Types")
 
     , tyInteger = typeWithStrName tenv "Integer"
     , dcInteger = dcWithStrName tenv "Integer" "Z#"
 
-    , tyChar = typeWithStrName tenv "Char"
-    , dcChar = dcWithStrName tenv "Char" "C#"
+    , tyWord = typeWithStrName tenv "Word"
+    , dcWord = dcWithStrName tenv "Word" "W#"
 
-    , tyBool = typeWithStrName tenv "Bool"
-    , dcTrue = dcWithStrName tenv "Bool" "True"
-    , dcFalse = dcWithStrName tenv "Bool" "False"
+    , tyChar = typeWithStrNameInModule tenv "Char" (Just "GHC.Types")
+    , dcChar = dcWithStrNameInModule tenv "Char" "C#" (Just "GHC.Types")
+
+    , tyBool = typeWithStrNameInModule tenv "Bool" (Just "GHC.Types")
+    , dcTrue = dcWithStrNameInModule tenv "Bool" "True" (Just "GHC.Types")
+    , dcFalse = dcWithStrNameInModule tenv "Bool" "False" (Just "GHC.Types")
 
     , tyRational = typeWithStrName tenv "Rational"
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,6,0,0)
-    , tyList = typeWithStrName tenv "List"
-    , dcCons = dcWithStrName tenv "List" ":"
-    , dcEmpty = dcWithStrName tenv "List" "[]"
+    , tyList = typeWithStrNameInModule tenv "List" (Just "GHC.Types")
+    , dcCons = dcWithStrNameInModule tenv "List" ":" (Just "GHC.Types")
+    , dcEmpty = dcWithStrNameInModule tenv "List" "[]" (Just "GHC.Types")
 #else
-    , tyList = typeWithStrName tenv "[]"
-    , dcCons = dcWithStrName tenv "[]" ":"
-    , dcEmpty = dcWithStrName tenv "[]" "[]"
+    , tyList = typeWithStrNameInModule tenv "[]" (Just "GHC.Types")
+    , dcCons = dcWithStrNameInModule tenv "[]" ":" (Just "GHC.Types")
+    , dcEmpty = dcWithStrNameInModule tenv "[]" "[]" (Just "GHC.Types")
 #endif
 
     , tyMaybe = typeWithStrName tenv "Maybe"
     , dcJust = dcWithStrName tenv "Maybe" "Just"
     , dcNothing = dcWithStrName tenv "Maybe" "Nothing"
 
+  
+#if MIN_VERSION_GLASGOW_HASKELL(9,10,0,0)
+    , tyUnit = typeWithStrNameInModule tenv "Unit" (Just "GHC.Tuple")
+    , dcUnit = dcWithStrNameInModule tenv "Unit" "()" (Just "GHC.Tuple")
+#elif MIN_VERSION_GLASGOW_HASKELL(9,8,0,0)
+    , tyUnit = typeWithStrName tenv "Unit"
+    , dcUnit = dcWithStrName tenv "Unit" "()"
+#else
     , tyUnit = typeWithStrName tenv "()"
     , dcUnit = dcWithStrName tenv "()" "()"
+#endif
+
+    , tyPrimTuple = typeWithStrName tenv "(#,#)"
+    , dcPrimTuple = dcWithStrName tenv "(#,#)" "(#,#)"
+
+    , tyMutVar = typeWithStrName tenv "MutVar#"
+    , dcMutVar = dcWithStrName tenv "MutVar#" "MutVar#"
+    , tyState = typeWithStrName tenv "State#"
+    , dcState = dcWithStrName tenv "State#" "State#"
+    , tyRealWorld = typeWithStrName tenv "RealWorld"
+    , dcRealWorld = dcWithStrName tenv "RealWorld" "RealWorld"
+
+    , tyHandle = typeWithStrName tenv "Handle"
+
+    , tyIP = typeWithStrName tenv "IP"
 
     , eqTC = eqT
     , numTC = numT
@@ -101,10 +136,21 @@ initKnownValues eenv tenv tc =
     , orFunc = exprWithStrName eenv "||"
     , notFunc = exprWithStrName eenv "not"
 
+    , typeIndex = type_index
+    , adjStr = exprWithStrName eenv "adjStr"
+    , checkStrLazy = exprWithStrName eenv "checkStrLazy"
+
+    , usingSMTLams = exprWithStrName eenv "usingSMTLams#"
+    , usingLiteralTables = exprWithStrName eenv "usingLiteralTables#"
+    , tyLitTableInfo = typeWithStrName tenv "LitTableInfo"
+    , dcLitTableInfo = dcWithStrName tenv "LitTableInfo" "LTI" 
+
     , errorFunc = exprWithStrName eenv "error"
     , errorEmptyListFunc = exprWithStrName eenv "errorEmptyList"
     , errorWithoutStackTraceFunc = exprWithStrName eenv "errorWithoutStackTrace"
     , patErrorFunc = exprWithStrName eenv "patError"
+
+    , smtStringFuncs = HS.empty
     }
 
 exprWithStrName :: E.ExprEnv -> T.Text -> Name
@@ -126,8 +172,22 @@ dcWithStrName tenv ts dcs =
                   (show $ T.unpack ts) ++ "] [" ++ (show $ T.unpack dcs) ++ "]"
     dc -> dcWithStrName' dc dcs
 
+typeWithStrNameInModule :: TypeEnv -> T.Text -> Maybe T.Text -> Name
+typeWithStrNameInModule tenv s s_mod =
+  case HM.toList $ HM.filterWithKey (\(Name n mmod _ _) _ -> n == s && mmod == s_mod) tenv of
+    (n, _):_ -> n
+    _ -> error $ "No type found in typeWithStrNameInModule " ++ (show $ T.unpack s)
+
+dcWithStrNameInModule :: TypeEnv -> T.Text -> T.Text -> Maybe T.Text -> Name
+dcWithStrNameInModule tenv ts dcs s_mod =
+  case concatMap dataCon . HM.elems $ HM.filterWithKey (\(Name n mmod _ _) _ -> n == ts && mmod == s_mod) tenv of
+    [] -> error $ "No type found in dcWithStrNameInModule [" ++
+                  (show $ T.unpack ts) ++ "] [" ++ (show $ T.unpack dcs) ++ "]"
+    dc -> dcWithStrName' dc dcs
+
+
 dcWithStrName' :: [DataCon] -> T.Text -> Name
-dcWithStrName' (DataCon n@(Name n' _ _ _) _:xs) s =
+dcWithStrName' (DataCon n@(Name n' _ _ _) _ _ _:xs) s =
   if n' == s then n else dcWithStrName' xs s
 dcWithStrName' _ s = error $ "No dc found in dcWithStrName [" ++ (show $ T.unpack s) ++ "]"
 
@@ -136,13 +196,41 @@ superClassExtractor tc tc_n sc_n =
     case lookupTCClass tc_n tc of
         Just c
             | Just (_, i) <- find extractsSC (superclasses c) -> idName i
-            | otherwise -> error $ "superClassExtractor: Extractor not found " ++ show (superclasses c)
+            | otherwise -> error $ "superClassExtractor: Extractor not found\n" ++ show sc_n ++ "\n" ++ show (superclasses c)
         Nothing -> error $ "superClassExtractor: Class not found " ++ show tc_n
     where
         extractsSC (t, _) =
             let
-                t_c = tyAppCenter . returnType . PresType $ t
+                t_c = tyAppCenter $ returnType t
             in
             case t_c of
                 TyCon n _ -> n == sc_n
                 _ -> False
+
+addSmtStringFunc :: Name -> KnownValues -> KnownValues
+addSmtStringFunc n kv = kv { smtStringFuncs = HS.insert n (smtStringFuncs kv) }
+
+recalcSmtStringFuncs :: E.ExprEnv -> KnownValues -> Bool -> Bool -> KnownValues
+recalcSmtStringFuncs eenv kv using_lams using_lts =
+    kv { smtStringFuncs = mkSmtStringFuncs
+                            (typeIndex kv)
+                            (usingSMTLams kv)
+                            (usingLiteralTables kv)
+                            using_lams
+                            using_lts
+                            eenv }
+
+mkSmtStringFuncs :: Name -> Name -> Name -> Bool -> Bool -> E.ExprEnv -> HS.HashSet Name
+mkSmtStringFuncs ty_ind smt_lam lit_tab using_lams using_lts =
+    HS.fromList . E.keys . E.filter (getAny . evalASTs go) . E.filter (getAll . evalASTs exact)
+  where
+    go (Var (Id n _)) | n == ty_ind = Any True
+    go _ = Any False
+
+    -- Functions aren't SMT representable if they use SMT lambdas and we don't, or if
+    -- they use literal tables and we don't.
+    -- Note that literal table creation can fail at runtime, though it will only fail
+    -- for functions that include `error`, which is also not representable.
+    exact (Var (Id n _)) | n == smt_lam && not using_lams = All False
+    exact (Var (Id n _)) | n == lit_tab && not using_lts = All False
+    exact _ = All True

@@ -5,7 +5,7 @@
 
 module G2.Execution.RuleTypes where
 
-import Data.Data (Data, Typeable)
+import Data.Data (Data)
 
 import G2.Language.AST
 import G2.Language.Naming
@@ -19,20 +19,27 @@ import GHC.Generics (Generic)
 data Rule = RuleEvalVal
           | RuleEvalVarNonVal Name
           | RuleEvalVarVal Name
+          | RuleEvalVarPoly
           | RuleEvalUnInt
           | RuleEvalApp Expr
 
           | RuleEvalPrimAlreadyNorm
+          | RuleEvalPrimFloatTicks
+          | RuleEvalPrimToNormWithState
+          | RuleEvalPrimToNormSymbolic
           | RuleEvalPrimToNorm
+          | RuleEvalForcePrimToNorm
 
           | RuleEvalLet [Name]
 
-          | RuleEvalCaseData [Name]
+          | RuleEvalCaseData
           | RuleEvalCaseLit
           | RuleEvalCaseDefault
           | RuleEvalCaseSym
           | RuleEvalCasePrim
           | RuleEvalCaseNonVal
+          | RuleEvalCaseBottom
+          | RuleEvalCaseInCase
 
           | RuleEvalCastSplit
           | RuleEvalCast
@@ -57,6 +64,11 @@ data Rule = RuleEvalVal
           | RuleReturnCAssume
           | RuleReturnCAssert
 
+          | RuleReturnLitTableExpl
+          | RuleReturnLitTableSB
+          | RuleReturnLitTableDiff
+          | RuleReturnLitTableErr
+
           | RuleIdentity
           | RulePrimError
 
@@ -71,6 +83,7 @@ data Rule = RuleEvalVal
           | RuleReturnCurrExprFr
 
           | RuleError
+          | RuleSkipCatch
 
           | RuleBind
 
@@ -79,7 +92,7 @@ data Rule = RuleEvalVal
           | RuleTick
           
           | RuleOther
-           deriving (Show, Eq, Read, Typeable, Data, Generic)
+           deriving (Show, Eq, Read, Data, Generic)
 
 instance Hashable Rule
 

@@ -1,4 +1,4 @@
-{-# LANGUAGE CPP #-}
+{-# LANGUAGE CPP, FlexibleContexts #-}
 
 module G2.Nebula (plugin) where
 
@@ -23,6 +23,7 @@ import System.IO.Unsafe
 import Data.List
 import qualified Data.Text as T
 import Options.Applicative
+import G2.Language.TyVarEnv as TV
 
 -- | During symbolic execution, we need to know definitions, types, etc.
 -- from previously compiled modules.  We also need to avoid reusing the same
@@ -53,7 +54,7 @@ nebulaPluginPass' m_entry nebula_config env modguts = do
     -- We want simpl to be False so the simplifier does not run, because
     -- this plugin get's inserted into the simplifier.  Thus, running the implifier
     -- results in an infinite loop.
-    let tconfig = (TranslationConfig {simpl = False, load_rewrite_rules = True})
+    let tconfig = (simplTranslationConfig {simpl = False, load_rewrite_rules = True, hpc_ticks = False})
         ems = EnvModSumModGuts env [] [modguts]
 
     prev_comp <- readIORef compiledModules
@@ -67,13 +68,13 @@ nebulaPluginPass' m_entry nebula_config env modguts = do
         injected_exg2 = specialInject merged_exg2
     writeIORef compiledModules $ Just (merged_exg2, new_nm, new_tm)
 
-    let simp_state = initSimpleState injected_exg2
+    let simp_state = initSimpleState injected_exg2 new_nm new_tm
 
-        (init_state, bindings) = initStateFromSimpleState simp_state Nothing False
-                                     (\_ ng _ _ _ _ _ -> (Prim Undefined TyBottom, [], [], ng))
-                                     (E.higherOrderExprs . IT.expr_env)
+        (init_state, bindings) = initStateFromSimpleState simp_state [Nothing] False
+                                     noStartFuncMkCurrExpr
+                                     (E.higherOrderExprs TV.empty . IT.expr_env)
                                      config
-
+    
     let total = []
     case m_entry of
         Just entry -> do
@@ -89,7 +90,7 @@ nebulaPluginPass' m_entry nebula_config env modguts = do
             mapM_ (checkRulePrinting config nebula_config init_state bindings total)
                 $ filter (\r -> L.ru_module r == mod_name) (rewrite_rules bindings)
 
-checkRulePrinting :: Config
+checkRulePrinting :: (ASTContainer t L.Type, ASTContainer t L.Expr) => Config
                   -> NebulaConfig
                   -> State t
                   -> Bindings
@@ -98,8 +99,13 @@ checkRulePrinting :: Config
                   -> IO (S.Result () () ())
 checkRulePrinting config nebula_config init_state bindings total rule = do
     let rule_name = T.unpack $ L.ru_name rule
+        nebula_config' = case log_rule nebula_config of
+                              Just n -> if n == rule_name then nebula_config
+                                        else nebula_config {log_states = NoLog}
+                              Nothing -> nebula_config
+    putStrLn $ "Log-rule nebula config = " ++ show (log_rule nebula_config)
     putStrLn $ "Checking " ++ rule_name
-    res <- checkRule config nebula_config init_state bindings total rule
+    res <- checkRule config nebula_config' init_state bindings total rule 
     case res of
         S.SAT _ -> putStrLn $ rule_name ++ " - counterexample found"
         S.UNSAT _ -> putStrLn $ rule_name ++ " - verified"

@@ -18,8 +18,9 @@ module G2.Liquid.Inference.Sygus.LiaSynth ( SynthRes (..)
                                           , blockedHashMap
                                           , unionBlockedModels) where
 
+import G2.Config
 import G2.Data.Utils
-import G2.Language as G2
+import G2.Language as G2 hiding (FuncConstraints, FuncConstraint)
 import qualified G2.Language.ExprEnv as E
 import G2.Liquid.Interface
 import G2.Liquid.Types
@@ -49,6 +50,7 @@ import Data.Maybe
 import qualified Data.Text as T
 import qualified Text.Builder as TB
 import qualified Data.Text.IO as T
+import qualified G2.Language.TyVarEnv as TV 
 
 data SynthRes = SynthEnv
                   GeneratedSpecs -- ^ The synthesized specifications
@@ -74,14 +76,15 @@ liaSynth con iter ghci lrs evals meas_ex fc ut blk_mdls to_be_ns ns_synth = do
         tenv = type_env . state $ lr_state lrs
         tc = type_classes . state $ lr_state lrs
         meas = lrsMeasures ghci lrs
+        tyvarenv = tyvar_env . state $ lr_state lrs
 
-    si <- buildSpecInfo eenv tenv tc meas ghci fc ut to_be_ns ns_synth
+    si <- buildSpecInfo tyvarenv eenv tenv tc meas ghci fc ut to_be_ns ns_synth
 
     liftIO . putStrLn $ "si = " ++ show si
 
     MaxSize max_sz <- maxSynthFormSizeM
 
-    synth con iter ghci eenv tenv meas meas_ex evals si fc blk_mdls max_sz
+    synth tyvarenv con iter ghci eenv tenv meas meas_ex evals si fc blk_mdls max_sz
 
 liaSynthOfSize :: (InfConfigM m, ProgresserM m) => Integer -> M.Map Name SpecInfo -> m (M.Map Name SpecInfo)
 liaSynthOfSize sz m_si = do
@@ -94,12 +97,12 @@ liaSynthOfSize sz m_si = do
                         s_syn_pre' =
                             map (mapPB
                                     (\psi ->
-                                        psi { sy_coeffs = mkCNF (>= 1) sz (fromInteger max_form_sz) (sy_name psi) psi }
+                                        psi { sy_coeffs = mkCNF (>= 1) (use_mod inf_c) sz (fromInteger max_form_sz) (sy_name psi) psi }
                                     )
                                  ) (s_syn_pre si)
                         s_syn_post' =
                             mapPB (\psi -> 
-                                        psi { sy_coeffs = mkCNF (>= 1) sz (fromInteger max_form_sz) (sy_name psi) psi }
+                                        psi { sy_coeffs = mkCNF (>= 1) (use_mod inf_c) sz (fromInteger max_form_sz) (sy_name psi) psi }
                                   ) (s_syn_post si)
                     in
                     si { s_syn_pre = s_syn_pre' -- (s_syn_pre si) { sy_coeffs = pre_c }
@@ -108,15 +111,15 @@ liaSynthOfSize sz m_si = do
     return m_si'
     where
 
-mkCNF :: (Int -> Bool) -> Integer -> Int -> String -> SynthSpec -> CNF
-mkCNF prd sz ms s psi_ =
+mkCNF :: (Int -> Bool) -> Maybe UseMod -> Integer -> Int -> String -> SynthSpec -> CNF
+mkCNF prd use_md sz ms s psi_ =
     (if length (set_sy_args psi_) + length (set_sy_rets psi_) == 0
         then
           [ 
               (
                   s ++ "_c_coeff_act_" ++ show j
               ,
-                   [ mkCoeffs prd s psi_ j k | k <- [1..sz] ] -- Ors
+                   [ mkCoeffs prd use_md s psi_ j k | k <- [1..sz] ] -- Ors
               )
           | j <-  [1..sz] ] -- Ands
         else [])
@@ -144,8 +147,8 @@ mkCNF prd sz ms s psi_ =
         else [])
 
 
-mkCoeffs :: (Int -> Bool) -> String -> SynthSpec -> Integer -> Integer -> Forms
-mkCoeffs prd s psi j k =
+mkCoeffs :: (Int -> Bool) -> Maybe UseMod -> String -> SynthSpec -> Integer -> Integer -> Forms
+mkCoeffs prd use_md s psi j k =
     let
         ars = length (int_sy_args psi)
         rets = length (int_sy_rets psi)
@@ -155,6 +158,8 @@ mkCoeffs prd s psi j k =
           c_active = s ++ "_f_act_" ++ show j ++ "_t_" ++ show k
         , c_op_branch1 = s ++ "_lia_op1_" ++ show j ++ "_t_" ++ show k
         , c_op_branch2 = s ++ "_lia_op2_" ++ show j ++ "_t_" ++ show k
+        , c_op_branch3 = s ++ "_lia_op3_" ++ show j ++ "_t_" ++ show k
+        , c_op_branch4 = s ++ "_lia_op4_" ++ show j ++ "_t_" ++ show k
         , b0 = s ++ "_b_" ++ show j ++ "_t_" ++ show k
         
         -- We only want solutions that have one or more return values with a
@@ -170,6 +175,19 @@ mkCoeffs prd s psi j k =
         , rets_coeffs = 
             [ s ++ "_r_c_" ++ show j ++ "_t_" ++ show k ++ "_a_" ++ show a
             | a <- [1..rets]]
+
+        , ars_coeffs_rhs =
+            if prd rets
+                then
+                    [ s ++ "_a_c_" ++ show j ++ "_t_" ++ show k ++ "_a_" ++ show a ++ "_rhs"
+                    | a <- [1..ars]]
+                else
+                    []
+        , rets_coeffs_rhs = 
+            [ s ++ "_rhs_r_c_" ++ show j ++ "_t_" ++ show k ++ "_a_" ++ show a ++ "_rhs"
+            | a <- [1..rets]]
+
+        , allow_mod = fromMaybe NoMod use_md
         }
 
 mkSetForms :: (Int -> Bool) -> Int -> String -> SynthSpec -> Integer -> Integer -> Forms
@@ -188,6 +206,8 @@ mkSetForms prd max_sz s psi j k =
           c_active = s ++ "_s_act_" ++ show j ++ "_t_" ++ show k
         , c_op_branch1 = s ++ "_set_op1_" ++ show j ++ "_t_" ++ show k
         , c_op_branch2 = s ++ "_set_op2_" ++ show j ++ "_t_" ++ show k
+        , c_op_branch3 = s ++ "_set_op3_" ++ show j ++ "_t_" ++ show k
+        , c_op_branch4 = s ++ "_set_op4_" ++ show j ++ "_t_" ++ show k
 
         , int_sing_set_bools_lhs =
             if prd rets
@@ -249,6 +269,8 @@ mkBoolForms prd sz max_sz s psi j k =
           c_active = s ++ "_bool_act_" ++ show j ++ "_t_" ++ show k
         , c_op_branch1 = s ++ "_bool_op1_" ++ show j ++ "_t_" ++ show k
         , c_op_branch2 = s ++ "_bool_op2_" ++ show j ++ "_t_" ++ show k
+        , c_op_branch3 = s ++ "_bool_op3_" ++ show j ++ "_t_" ++ show k
+        , c_op_branch4 = s ++ "_bool_op3_" ++ show j ++ "_t_" ++ show k
 
         , ars_bools =
             if prd rets
@@ -263,7 +285,7 @@ mkBoolForms prd sz max_sz s psi j k =
 
         , forms = concat
                 . map snd
-                $ mkCNF (const True) sz max_sz (s ++ "_bool_" ++ show j ++ "_t_" ++ show k ++ "_" )
+                $ mkCNF (const True) Nothing sz max_sz (s ++ "_bool_" ++ show j ++ "_t_" ++ show k ++ "_" )
                         (psi { sy_args = filter (not . isBool . smt_sort) (sy_args psi)
                              , sy_rets = filter (not . isBool . smt_sort) (sy_rets psi) })
         }
@@ -272,7 +294,8 @@ mkBoolForms prd sz max_sz s psi j k =
             isBool _ = False
 
 synth :: (InfConfigM m, ProgresserM m, MonadIO m, SMTConverter con)
-      => con
+      => TV.TyVarEnv
+      -> con
       -> Iteration
       -> [GhcInfo]
       -> NMExprEnv
@@ -285,7 +308,7 @@ synth :: (InfConfigM m, ProgresserM m, MonadIO m, SMTConverter con)
       -> BlockedModels
       -> Size
       -> m SynthRes
-synth con iter ghci eenv tenv meas meas_ex evals si fc blk_mdls sz = do
+synth tv con iter ghci eenv tenv meas meas_ex evals si fc blk_mdls sz = do
     si' <- liaSynthOfSize sz si
     let zero_coeff_hdrs = softCoeffAssertZero si' ++ softClauseActAssertZero si' -- ++ softFuncActAssertZero si'
         -- zero_coeff_hdrs = softFuncActAssertZero si' ++ softClauseActAssertZero si'
@@ -322,7 +345,7 @@ synth con iter ghci eenv tenv meas meas_ex evals si fc blk_mdls sz = do
 
     MaxSize max_sz <- maxSynthFormSizeM
 
-    res <- synth' con ghci eenv tenv meas meas_ex evals si' fc ex_assrts drop_if_unknown blk_mdls sz
+    res <- synth' tv con ghci eenv tenv meas meas_ex evals si' fc ex_assrts drop_if_unknown blk_mdls sz
     case res of
         SynthEnv _ _ n_mdl _ -> do
             new  <- checkModelIsNewFunc con si' n_mdl non_equiv_mdls
@@ -337,11 +360,11 @@ synth con iter ghci eenv tenv meas meas_ex evals si fc blk_mdls sz = do
                         mdls' = foldr (\n -> insertEquivBlockedModel sz (MNOnlySMTNames [n]) n_mdl) blk_mdls mn
 
                     liftIO . putStrLn $ "mn = " ++ show mn
-                    synth con iter ghci eenv tenv meas meas_ex evals si fc mdls' sz
+                    synth tv con iter ghci eenv tenv meas meas_ex evals si fc mdls' sz
         SynthFail _
-            | sz < max_sz -> synth con iter ghci eenv tenv meas meas_ex evals si fc blk_mdls (sz + 1)
+            | sz < max_sz -> synth tv con iter ghci eenv tenv meas meas_ex evals si fc blk_mdls (sz + 1)
             | FirstRound <- iter -> do
-                no_max_res <- synth' con ghci eenv tenv meas meas_ex evals si' fc ex_assrts2 drop_if_unknown blk_mdls sz
+                no_max_res <- synth' tv con ghci eenv tenv meas meas_ex evals si' fc ex_assrts2 drop_if_unknown blk_mdls sz
                 case no_max_res of
                     SynthEnv gs _ _ _ -> do
                         let lits = concatMap exprIntegers $ allExprs gs
@@ -352,7 +375,8 @@ synth con iter ghci eenv tenv meas meas_ex evals si fc blk_mdls sz = do
             | otherwise -> return res
     
 synth' :: (InfConfigM m, ProgresserM m, MonadIO m, SMTConverter con)
-       => con
+       => TV.TyVarEnv 
+       -> con
        -> [GhcInfo]
        -> NMExprEnv
        -> TypeEnv
@@ -366,10 +390,10 @@ synth' :: (InfConfigM m, ProgresserM m, MonadIO m, SMTConverter con)
        -> BlockedModels
        -> Size
        -> m SynthRes
-synth' con ghci eenv tenv meas meas_ex evals m_si fc headers drop_if_unknown blk_mdls sz = do
+synth' tv con ghci eenv tenv meas meas_ex evals m_si fc headers drop_if_unknown blk_mdls sz = do
     let n_for_m = namesForModel m_si
     let consts = arrayConstants m_si
-    (constraints, nm_fc_map) <- nonMaxCoeffConstraints ghci eenv tenv meas meas_ex evals m_si fc
+    (constraints, nm_fc_map) <- nonMaxCoeffConstraints tv ghci eenv tenv meas meas_ex evals m_si fc
     let hdrs = SetLogic ALL:consts ++ constraints ++ headers ++ drop_if_unknown
 
     liftIO $ if not (null drop_if_unknown) then putStrLn "non empty drop_if_unknown" else return ()
@@ -388,7 +412,7 @@ synth' con ghci eenv tenv meas meas_ex evals m_si fc headers drop_if_unknown blk
             return (SynthFail fc_uc)
         Unknown _ maybe_mdl
             | not (null drop_if_unknown) ->
-                synth' con ghci eenv tenv meas meas_ex evals m_si fc headers [] blk_mdls sz
+                synth' tv con ghci eenv tenv meas meas_ex evals m_si fc headers [] blk_mdls sz
             | Just mdl <- maybe_mdl -> do
                 liftIO $ putStrLn "Unknown model!"
                 let gs' = modelToGS m_si mdl
@@ -403,11 +427,12 @@ synth' con ghci eenv tenv meas meas_ex evals m_si fc headers drop_if_unknown blk
 runConstraintsForSynth :: (InfConfigM m, MonadIO m)
                        => [SMTHeader] -> [(SMTName, Sort)] -> m (Result SMTModel UnsatCore ())
 runConstraintsForSynth headers vs = do
+    g2_con <- g2ConfigM
     inf_con <- infConfigM
     if use_binary_minimization inf_con
         then do
-            z3_dir <- liftIO $ getZ3 100000
-            z3_max <-liftIO $ mkMaximizeSolver =<< getZ3 50000
+            z3_dir <- liftIO $ getZ3 (print_smt g2_con) 100000
+            z3_max <-liftIO $ mkMaximizeSolver vs =<< getZ3 (print_smt g2_con) 110000
 
             liftIO $ setProduceUnsatCores z3_dir
             liftIO $ setProduceUnsatCores z3_max
@@ -420,13 +445,26 @@ runConstraintsForSynth headers vs = do
             liftIO $ checkSatInstr z3_max
             
             res <- liftIO $ waitForRes2 Nothing Nothing z3_dir z3_max vs
+            liftIO $ print res
+
+            -- In case both solvers failed to find a maximally satisfying result, try to get the best result possible
+            res' <- case res of
+                        Unknown _ _ -> do
+                            mr <- liftIO $ getBestFoundResult z3_max
+                            case mr of
+                                Just (SAT m) -> do
+                                    liftIO $ putStrLn "Best model"
+                                    liftIO $ print m
+                                    return (SAT m)
+                                _ -> return res
+                        _ -> return res
 
             liftIO $ closeIO z3_dir
             liftIO $ closeIO z3_max
 
-            return res
+            return res'
         else do
-            z3_dir <- liftIO $ getZ3 100000
+            z3_dir <- liftIO $ getZ3 (print_smt g2_con) 100000
 
             liftIO $ setProduceUnsatCores z3_dir
             liftIO $ addFormula z3_dir headers
@@ -639,13 +677,19 @@ filterRelOpBranch si mdl =
         clauses = sy_coeffs si
         coeff_nms = concatMap snd clauses
     in
-    -- If we are not using a clause, we don't care about c_op_branch1 and c_op_branch2
-    -- If we are using a clause but c_op_branch1 is true, we don't care about c_op_branch2
+    -- If we are not using a clause, we don't care about c_op_branch1, c_op_branch2, or c_op_branch3
+    -- If we are using a clause but c_op_branch1 is true, we don't care about c_op_branch2 or c_op_branch3
+    -- If we are using a clause but c_op_branch2 is true, we don't care about c_op_branch3
     foldr (\form mdl_ -> if
               | M.lookup (c_active form) mdl == Just (VBool False) ->
-                  M.delete (c_op_branch2 form) $ M.delete (c_op_branch1 form) mdl_
+                    M.delete (c_op_branch4 form)
+                  $ M.delete (c_op_branch3 form)
+                  $ M.delete (c_op_branch2 form)
+                  $ M.delete (c_op_branch1 form) mdl_
               | M.lookup (c_op_branch1 form) mdl == Just (VBool True) ->
-                  M.delete (c_op_branch2 form) mdl_
+                  M.delete (c_op_branch4 form) $ M.delete (c_op_branch3 form) $ M.delete (c_op_branch2 form) mdl_
+              | M.lookup (c_op_branch2 form) mdl == Just (VBool True) ->
+                  M.delete (c_op_branch4 form) $ M.delete (c_op_branch3 form) mdl_
               | otherwise -> mdl) mdl coeff_nms
 
 -- | Create specification definitions corresponding to previously rejected models,
@@ -760,7 +804,7 @@ renameByAdding i si =
 
 buildLIA_SMT_fromModel :: SMTModel -> SynthSpec -> SMTAST
 buildLIA_SMT_fromModel mdl sf =
-    buildSpec (:+) (:*) (.=.) (.=.) (:>) (:>=) Ite Ite
+    buildSpec (:+) (:*) Modulo (.=.) (.=.) (./=.) (:>) (:>=) IteSMT IteSMT
               mkSMTAnd mkSMTAnd mkSMTOr
               mkSMTUnion mkSMTIntersection smtSingleton
               mkSMTIsSubsetOf (flip ArraySelect)
@@ -779,10 +823,10 @@ buildLIA_SMT_fromModel mdl sf =
 
         vset n
             | Just v <- M.lookup n mdl = v
-            | otherwise = V n (SortArray SortInt SortBool)
+            | otherwise = V n (SortArray [SortInt] SortBool)
 
 smtSingleton :: SMTAST -> SMTAST
-smtSingleton mem = ArrayStore falseArray mem (VBool True)
+smtSingleton mem = ArrayStore falseArray [mem] (VBool True)
 
 blockVars :: String -> SpecInfo -> ([PolyBound [(SMTName, Sort)]], PolyBound [(SMTName, Sort)])
 blockVars str si = ( map (uncurry mk_blk_vars) . zip (map show ([0..] :: [Integer])) $ s_syn_pre si
@@ -915,38 +959,38 @@ mkRetNonZero' si =
                   (\(act, cff) ->
                           Solver.Assert (((:!) $ V act SortBool)
                         :=> 
-                          mkSMTOr (concatMap (\c -> mkCoeffRetNonZero c) cff))
+                          mkSMTOr (map (\c -> mkCoeffRetNonZero c) cff))
                   ) cffs
               ) sy_sps
 
-mkCoeffRetNonZero :: Forms -> [SMTAST]
+mkCoeffRetNonZero :: Forms -> SMTAST
 mkCoeffRetNonZero cffs@(LIA {}) =
     let
         act = c_active cffs
         ret_cffs = rets_coeffs cffs
     in
     case null ret_cffs of
-        True -> [VBool True]
+        True -> VBool True
         False -> 
-            [V act SortBool :=> mkSMTOr (map (\r -> V r SortInt :/= VInt 0) ret_cffs)]
+            mkSMTAnd [V act SortBool, mkSMTOr (map (\r -> V r SortInt :/= VInt 0) ret_cffs)]
 mkCoeffRetNonZero cffs@(Set {}) =
     let
         act = c_active cffs
         ret_bools = concat $ rets_bools_lhs cffs ++ rets_bools_rhs cffs
     in
     case null ret_bools of
-        True -> [VBool True]
+        True -> VBool True
         False -> 
-            [V act SortBool :=> mkSMTOr (map (\r -> V r SortBool) ret_bools)]
+            mkSMTAnd [V act SortBool, mkSMTOr (map (\r -> V r SortBool) ret_bools)]
 mkCoeffRetNonZero cffs@(BoolForm {}) =
     let
         act = c_active cffs
         ret_bools = rets_bools cffs
     in
     case null ret_bools of
-        True -> [VBool True]
+        True -> VBool True
         False -> 
-            [V act SortBool :=> mkSMTOr (map (\r -> (:!) (V r SortBool)) ret_bools)]
+            mkSMTAnd[V act SortBool :=> mkSMTOr (map (\r -> (:!) (V r SortBool)) ret_bools)]
 
 -- This function aims to limit the number of different models that can be produced
 -- that result in equivalent specifications. 
@@ -1052,21 +1096,21 @@ arrayConstants si =
   in
   if any (\case Set {} -> True; _ -> False) frms
       then
-          [ VarDecl (TB.text "true_array") (SortArray SortInt SortBool)
-          , Solver.Assert (trueArray := (mkSMTUniversalArray SortInt SortBool))
-          , VarDecl (TB.text "false_array") (SortArray SortInt SortBool)
-          , Solver.Assert (falseArray := (mkSMTEmptyArray SortInt SortBool))]
+          [ VarDecl (TB.text "true_array") (SortArray [SortInt] SortBool)
+          , Solver.Assert (trueArray := (mkSMTUniversalArray [SortInt] SortBool))
+          , VarDecl (TB.text "false_array") (SortArray [SortInt] SortBool)
+          , Solver.Assert (falseArray := (mkSMTEmptyArray [SortInt] SortBool))]
       else []
 
 trueArray :: SMTAST
-trueArray = V "true_array" (SortArray SortInt SortBool)
+trueArray = V "true_array" (SortArray [SortInt] SortBool)
 
 falseArray :: SMTAST
-falseArray = V "false_array" (SortArray SortInt SortBool)
+falseArray = V "false_array" (SortArray [SortInt] SortBool)
 
-nonMaxCoeffConstraints :: (InfConfigM m, ProgresserM m) => [GhcInfo] -> NMExprEnv -> TypeEnv -> Measures -> MeasureExs -> Evals Bool  -> M.Map Name SpecInfo -> FuncConstraints
+nonMaxCoeffConstraints :: (InfConfigM m, ProgresserM m) => TV.TyVarEnv -> [GhcInfo] -> NMExprEnv -> TypeEnv -> Measures -> MeasureExs -> Evals Bool  -> M.Map Name SpecInfo -> FuncConstraints
                        -> m ([SMTHeader], HM.HashMap SMTName FuncConstraint)
-nonMaxCoeffConstraints ghci eenv tenv meas meas_ex evals m_si fc = do
+nonMaxCoeffConstraints tv ghci eenv tenv meas meas_ex evals m_si fc = do
     synth_fresh <- synthFreshM
     incrSynthFreshM
     let evals' = assignIds evals
@@ -1090,9 +1134,9 @@ nonMaxCoeffConstraints ghci eenv tenv meas meas_ex evals m_si fc = do
 
         lim_equiv_smt = limitEquivModels m_si
 
-        poly_access = polyAccessConstraints2 ghci meas m_si
+        poly_access = polyAccessConstraints2 tv ghci meas m_si
     
-    fc_smt <- constraintsToSMT eenv tenv meas meas_ex evals' m_si fc
+    fc_smt <- constraintsToSMT tv eenv tenv meas meas_ex evals' m_si fc
 
     return
         (    var_act_hdrs
@@ -1114,7 +1158,8 @@ nonMaxCoeffConstraints ghci eenv tenv meas meas_ex evals m_si fc = do
         , nm_fc)
 
 constraintsToSMT :: (InfConfigM m, ProgresserM m) =>
-                     NMExprEnv
+                     TV.TyVarEnv
+                  -> NMExprEnv
                   -> TypeEnv
                   -> Measures
                   -> MeasureExs
@@ -1122,10 +1167,10 @@ constraintsToSMT :: (InfConfigM m, ProgresserM m) =>
                   -> M.Map Name SpecInfo
                   -> FuncConstraints
                   -> m [SMTHeader]
-constraintsToSMT eenv tenv meas meas_ex evals si fc =
+constraintsToSMT tv eenv tenv meas meas_ex evals si fc =
     return . map (Solver.Assert) =<<
-        convertConstraints 
-                    convertExprToSMT
+        (convertConstraints tv)
+                    (convertExprToSMT tv)
                     (ifNotNull mkSMTAnd (VBool True))
                     (ifNotNull mkSMTOr (VBool False))
                     (:!)
@@ -1138,13 +1183,13 @@ constraintsToSMT eenv tenv meas meas_ex evals si fc =
         ifNotNull _ def [] = def
         ifNotNull f _ xs = f xs
 
-convertExprToSMT :: G2.Expr -> SMTAST
-convertExprToSMT e = 
+convertExprToSMT :: TV.TyVarEnv -> G2.Expr -> SMTAST
+convertExprToSMT tv e = 
     case e of
-        (App (App (Data (DataCon _ _)) _) ls)
+        (App (App (Data _) _) ls)
             | Just is <- extractInts ls ->
-                foldr (\i arr -> ArrayStore arr (VInt i) (VBool True)) falseArray is
-        _ -> exprToSMT e
+                foldr (\i arr -> ArrayStore arr [VInt i] (VBool True)) falseArray is
+        _ -> exprToSMT tv e
 
 extractInts :: G2.Expr -> Maybe [Integer]
 extractInts (App (App (App (Data _ ) (Type _)) (App _ (Lit (LitInt i)))) xs) =
@@ -1206,8 +1251,8 @@ sySpecGetOpBranches = concatMap sySpecGetOpBranchesForm . concatMap snd . sy_coe
 
 sySpecGetOpBranchesForm :: Forms -> [SMTName]
 sySpecGetOpBranchesForm c@(BoolForm {}) =
-    [c_op_branch1 c, c_op_branch2 c] ++ concatMap sySpecGetOpBranchesForm (forms c)
-sySpecGetOpBranchesForm c = [c_op_branch1 c, c_op_branch2 c]
+    [c_op_branch1 c, c_op_branch2 c, c_op_branch3 c, c_op_branch4 c] ++ concatMap sySpecGetOpBranchesForm (forms c)
+sySpecGetOpBranchesForm c = [c_op_branch1 c, c_op_branch2 c, c_op_branch3 c, c_op_branch4 c]
 ---
 
 sySpecGetActs :: SynthSpec -> [SMTName]
@@ -1280,14 +1325,22 @@ defineSynthLIAFuncSF sf =
 -- Building LIA Formulas
 ------------------------------------
 
-type Plus a = a ->  a -> a
-type Mult a = a ->  a -> a
+type Plus a = a -> a -> a
+type Mult a = a -> a -> a
+type Mod a = a -> a -> a
 type EqF a b = a -> a -> b
+type NeqF a b = a -> a -> b
 type Gt a b = a -> a -> b
 type GEq a b = a -> a -> b
 type Ite b a = b -> a -> a -> a
 type And b c = [b] -> c
 type Or b = [b] -> b
+
+-- | Generates a let expression during SMT translation.
+-- The introduced variable has a fixed name, so can be used only once.
+type LetEx a b = a -- ^ The bindee
+               -> (a -> b) -- ^ Mapping from a bound variable to an expression using that variable
+               -> b
 
 type IsSubsetOf a b = a -> a -> b
 type IsMember a b = a -> a -> b
@@ -1306,10 +1359,10 @@ type UniversalSet s = s
 
 buildLIA_SMT :: SynthSpec -> SMTAST
 buildLIA_SMT sf =
-    buildSpec (:+) (:*) (.=.) (.=.) (:>) (:>=) Ite Ite
+    buildSpec (:+) (:*) Modulo (.=.) (.=.) (./=.) (:>) (:>=) IteSMT IteSMT
               mkSMTAnd mkSMTAnd mkSMTOr mkSMTUnion mkSMTIntersection smtSingleton
               mkSMTIsSubsetOf (flip ArraySelect)
-              (flip V SortInt) VInt (flip V SortBool) (flip V $ SortArray SortInt SortBool)
+              (flip V SortInt) VInt (flip V SortBool) (flip V $ SortArray [SortInt] SortBool)
               falseArray
               trueArray
               sf
@@ -1331,8 +1384,8 @@ buildLIA_LH' si mv =
     let
         post_ars = allPostSpecArgs si
 
-        build ars = buildSpec ePlus eTimes
-                              bEq bIff bGt bGeq
+        build ars = buildSpec ePlus eTimes eMod
+                              bEq bIff bNeq bGt bGeq
                               eIte eIte id
                               pAnd pOr
                               eUnion eIntersection eSingleton
@@ -1375,6 +1428,8 @@ buildLIA_LH' si mv =
         ePlus (EBin LH.Times (ECon (I i)) x) y | i < 0 = EBin LH.Minus y (EBin LH.Times (ECon (I $ - i)) x)
         ePlus x y = EBin LH.Plus x y
 
+        eMod x y = EBin LH.Mod x y
+
         eIte PTrue x _ = x
         eIte PFalse _ y = y
         eIte _ _ _ = error "eIte: Should never have non-concrete bool"
@@ -1399,6 +1454,16 @@ buildLIA_LH' si mv =
             | EBin LH.Minus e1 e2 <- x
             , ECon (I 0) <- y = PAtom LH.Eq e1 e2
             | otherwise = PAtom LH.Eq x y
+
+        bNeq (ECon (I x)) (ECon (I y)) =
+            if x /= y then PTrue else PFalse
+        bNeq x y
+            | x == eUnivSet
+            , y == eUnivSet = PFalse
+            | x == eUnivSet || y == eUnivSet = PTrue
+            | EBin LH.Minus e1 e2 <- x
+            , ECon (I 0) <- y = PAtom LH.Ne e1 e2
+            | otherwise = PAtom LH.Ne x y
 
         bIff x y
             | x == y = PTrue
@@ -1456,8 +1521,10 @@ buildLIA_LH' si mv =
 
 buildSpec :: Show b => Plus a
           -> Mult a
+          -> Mod a
           -> EqF a b
           -> EqF b b
+          -> NeqF a b
           -> Gt a b
           -> GEq a b
           -> Ite b b 
@@ -1478,9 +1545,11 @@ buildSpec :: Show b => Plus a
           -> VSet a
           -> EmptySet a
           -> UniversalSet a
+
           -> SynthSpec
+
           -> c
-buildSpec plus mult eq eq_bool gt geq ite ite_set mk_and_sp mk_and mk_or mk_union mk_intersection mk_sing is_subset is_member vint cint vbool vset cemptyset cunivset sf =
+buildSpec plus mult mod_op eq eq_bool neq gt geq ite ite_set mk_and_sp mk_and mk_or mk_union mk_intersection mk_sing is_subset is_member vint cint vbool vset cemptyset cunivset sf =
     let
         all_coeffs = sy_coeffs sf
         lin_ineqs = map (\(cl_act, cl) -> vbool cl_act:map toLinInEqs cl) all_coeffs
@@ -1494,18 +1563,30 @@ buildSpec plus mult eq eq_bool gt geq ite ite_set mk_and_sp mk_and mk_or mk_unio
         toLinInEqs (LIA { c_active = act
                         , c_op_branch1 = op_br1
                         , c_op_branch2 = op_br2
+                        , c_op_branch3 = op_br3
+                        , c_op_branch4 = op_br4
                         , b0 = b
                         , ars_coeffs = acs
-                        , rets_coeffs =  rcs }) =
+                        , rets_coeffs = rcs
+                        
+                        , ars_coeffs_rhs = acs_rhs
+                        , rets_coeffs_rhs = rcs_rhs
+                        
+                        , allow_mod = al_mod }) =
             let
                 sm = lia_form acs rcs
+                sm_rhs = lia_form acs_rhs rcs_rhs
+
+                end_eq = if al_mod == UseMod
+                            then ite (vbool op_br4) (sm `geq` vint b)
+                                                (sm `eq` plus (sm_rhs `mod_op` cint 2) (vint b))
+                            else sm `geq` vint b
             in
             mk_and [vbool act, ite (vbool op_br1)
-                                  (sm `eq` vint b)
-                                  (ite (vbool op_br2) (sm `gt` vint b)
-                                               (sm `geq` vint b)
-                                  )
-                   ]
+                                    (sm `eq` vint b)
+                                    (ite (vbool op_br2) (sm `neq` vint b)
+                                        (ite (vbool op_br3) (sm `gt` vint b) end_eq))
+                    ]
         toLinInEqs (Set { c_active = act
 
                         , int_sing_set_bools_lhs = int_sing_bools_lhs
@@ -1566,10 +1647,10 @@ buildSpec plus mult eq eq_bool gt geq ite ite_set mk_and_sp mk_and mk_or mk_unio
 -- errors from LH.  Thus, we add softer assertions to, when possible,
 -- avoid using polymorphic access measures.
 
-polyAccessConstraints2 :: [GhcInfo] -> Measures -> M.Map Name SpecInfo -> [SMTHeader]
-polyAccessConstraints2 ghci meas =
+polyAccessConstraints2 :: TV.TyVarEnv -> [GhcInfo] -> Measures -> M.Map Name SpecInfo -> [SMTHeader]
+polyAccessConstraints2 tv ghci meas =
     let
-      pa_meas = getPolyAccessMeasures ghci meas
+      pa_meas = getPolyAccessMeasures tv ghci meas
     in
       map (flip AssertSoft Nothing)
     . polyAccessConstraints2' pa_meas
@@ -1603,13 +1684,13 @@ polyAccessConstraints2''' meas sys =
       usesPolyAcc (EApp (EVar lh) e) = lh `elem` meas' || usesPolyAcc e
       usesPolyAcc _ = False
 
-getPolyAccessMeasures :: [GhcInfo] -> Measures -> [(LH.Symbol, Type, Type)]
-getPolyAccessMeasures ghci =
+getPolyAccessMeasures :: TV.TyVarEnv -> [GhcInfo] -> Measures -> [(LH.Symbol, Type, Type)]
+getPolyAccessMeasures tv ghci =
       map (\(n, at, rt) -> (getLHMeasureName ghci n, at, rt)) 
     . mapMaybe (\(n, (t:ts, rt)) -> if null ts then Just (n, t, rt) else Nothing)
     . HM.toList
-    . E.map' (\e -> (filter (not . isLHDict) $ anonArgumentTypes e, returnType e))
-    . E.filter (isTyVar . returnType)
+    . E.map' (\e -> (filter (not . isLHDict) $ anonArgumentTypes $ typeOf tv e, returnType $ typeOf tv e))
+    . E.filter (isTyVar . returnType . typeOf tv)
     where
         isLHDict t
           | (TyCon (Name n _ _ _) _):_ <- unTyApp t = n == "lh"

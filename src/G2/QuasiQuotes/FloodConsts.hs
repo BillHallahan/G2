@@ -16,7 +16,7 @@ floodConstantsChecking :: [(Name, Expr)] -> State t -> Maybe (State t)
 floodConstantsChecking ne s =
     case floodConstants ne s of
         Just s' ->
-            if all (pathCondMaybeSatisfiable (type_env s') (known_values s'))
+            if all (pathCondMaybeSatisfiable (expr_env s') (type_env s') (tyvar_env s) (known_values s') (type_classes s'))
                    (PC.toList $ path_conds s')
                 then Just s'
                 else Nothing
@@ -33,7 +33,7 @@ floodConstant n e s
         case E.lookup n (expr_env s) of
             Just e' ->
                 let
-                    i = Id n $ typeOf e'
+                    i = Id n $ typeOf (tyvar_env s) e'
                     r_pc = replaceASTs (Var i) e (path_conds s) 
                 in
                 Just (s { expr_env = E.insert n e (expr_env s)
@@ -58,14 +58,15 @@ floodConstantList _ _ = Nothing
 -- Attempts to determine if a PathCond is satisfiable.  A return value of False
 -- means the PathCond is definitely unsatisfiable.  A return value of True means
 -- the PathCond may or may not be satisfiable. 
-pathCondMaybeSatisfiable :: TypeEnv -> KnownValues -> PathCond -> Bool
-pathCondMaybeSatisfiable _ _ (AltCond l1 (Lit l2) b) = (l1 == l2) == b
-pathCondMaybeSatisfiable _ _ (AltCond _ _ _) = True
-pathCondMaybeSatisfiable tenv kv (ExtCond e b) =
+pathCondMaybeSatisfiable :: ExprEnv -> TypeEnv -> TyVarEnv -> KnownValues -> TypeClasses -> PathCond -> Bool
+pathCondMaybeSatisfiable eenv tenv tv_env kv tc (ExtCond e b) =
     let
-        r = evalPrims tenv kv e
+        r = evalPrims eenv tenv tv_env kv tc e
         
         tr = mkBool kv True
         fal = mkBool kv False
     in
     if (r == tr && not b) || (r == fal && b) then False else True
+pathCondMaybeSatisfiable _ _ _ _ _ (SoftPC _) = True
+pathCondMaybeSatisfiable _ _ _ _ _ (MinimizePC _) = True
+pathCondMaybeSatisfiable eenv tenv tv_env kv tc (AssumePC _ _ hs) = any (pathCondMaybeSatisfiable eenv tenv tv_env kv tc . PC.unhashedPC) hs

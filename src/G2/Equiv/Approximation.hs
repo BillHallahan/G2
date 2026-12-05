@@ -19,7 +19,7 @@ moreRestrictive s1 s2 =
     let
         lkp n s = lookupConcOrSymBoth n (expr_env s) (opp_env $ track s)
     in
-    A.moreRestrictive moreRestrictiveCont generateLemma lkp s1 s2
+    A.moreRestrictive moreRestrictiveCont (Just generateLemma) lkp s1 s2
 
 moreRestrictiveCont :: StateET
                     -> StateET
@@ -37,11 +37,11 @@ moreRestrictiveCont s1 s2 ns hm active n1 n2 e1 e2 =
     in
     case (e1, e2) of
         (Tick t1 e1', Tick t2 e2') | labeledErrorName t1 == labeledErrorName t2 ->
-              A.moreRestrictive' moreRestrictiveCont generateLemma lkp s1 s2 ns hm active n1 n2 e1' e2'
+              A.moreRestrictive' moreRestrictiveCont (Just generateLemma) lkp s1 s2 ns hm active n1 n2 e1' e2'
         (Tick t e1', _) | isNothing $ labeledErrorName t ->
-              A.moreRestrictive' moreRestrictiveCont generateLemma lkp s1 s2 ns hm active n1 n2 e1' e2
+              A.moreRestrictive' moreRestrictiveCont (Just generateLemma) lkp s1 s2 ns hm active n1 n2 e1' e2
         (_, Tick t e2') | isNothing $ labeledErrorName t ->
-              A.moreRestrictive' moreRestrictiveCont generateLemma lkp s1 s2 ns hm active n1 n2 e1 e2'
+              A.moreRestrictive' moreRestrictiveCont (Just generateLemma) lkp s1 s2 ns hm active n1 n2 e1 e2'
         _ -> Left []
 
 -- When we make the two sides for a new lemma, if the two expressions
@@ -97,7 +97,7 @@ mkProposedLemma lm_name or_s1 or_s2 s1 s2 =
           Just c -> c
         h1' = E.mapConcOrSym (cs h2) h1
         h2' = E.mapConcOrSym (cs h1) h2
-        f (E.SymbObj _) e2 = e2
+        f (E.Sym _) e2 = e2
         f e1 _ = e1
         h1'' = E.unionWith f h1' h2'
         h2'' = E.unionWith f h2' h1'
@@ -120,6 +120,6 @@ syncEnvs s1 s2 =
 -- the left one takes precedence
 envMerge :: ExprEnv -> ExprEnv -> ExprEnv
 envMerge env h =
-  let f (E.SymbObj _) e2 = e2
+  let f (E.Sym _) e2 = e2
       f e1 _ = e1
   in E.unionWith f env h

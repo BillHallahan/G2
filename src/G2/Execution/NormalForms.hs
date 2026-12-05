@@ -1,24 +1,20 @@
+{-# LANGUAGE FlexibleContexts #-}
+
 module G2.Execution.NormalForms where
 
 import G2.Language
 import qualified G2.Language.Stack as S
 import qualified G2.Language.ExprEnv as E
-import G2.Language.Typing
 
 import qualified Data.HashSet as HS
 
 -- A Var counts as being in EVF if it's symbolic or if it's unmapped.
 isSWHNF :: State t -> Bool
-isSWHNF (State { expr_env = h, curr_expr = CurrExpr _ e }) =
-  let e' = modifyASTs stripTicks e
-      t = typeOf e'
-  in case e' of
-    Var _ -> (isPrimType t || not (concretizable t)) && isExprValueForm h e'
-    _ -> isExprValueForm h e'
-
-stripTicks :: Expr -> Expr
-stripTicks (Tick _ e) = e
-stripTicks e = e
+isSWHNF (State { expr_env = h, curr_expr = CurrExpr _ e, tyvar_env = tv }) =
+  let t = typeOf tv e
+  in case e of
+    Var _ -> (isPrimType t || not (concretizable t)) && isExprValueForm h e
+    _ -> isExprValueForm h e
 
 -- used by EquivADT and Tactics
 concretizable :: Type -> Bool
@@ -50,10 +46,10 @@ isExprValueForm eenv (App f a) = case unApp (App f a) of
     _ -> False
 isExprValueForm _ (Let _ _) = False
 isExprValueForm _ (Case _ _ _ _) = False
-isExprValueForm eenv (Cast e (t :~ _)) = not (hasFuncType t) && isExprValueForm eenv e
+isExprValueForm eenv (Cast e _) = isExprValueForm eenv e
 isExprValueForm _ (Tick _ _) = False
 isExprValueForm _ (NonDet _) = False
-isExprValueForm _ (SymGen _) = False
+isExprValueForm _ (SymGen _ _) = False
 isExprValueForm _ (Assume _ _ _) = False
 isExprValueForm _ (Assert _ _ _) = False
 isExprValueForm _ _ = True
@@ -62,15 +58,21 @@ isExprValueForm _ _ = True
 -- * The `Stack` is empty.
 -- * The `ExecCode` is in a `Return` form.
 -- * We have no path conds to reduce
+-- * We are not able to run a symbolic function
 isExecValueForm :: State t -> Bool
-isExecValueForm state | Nothing <- S.pop (exec_stack state)
-                      , CurrExpr Return _ <- curr_expr state
-                      , non_red_path_conds state == [] = True
-                      | otherwise = False
-
+isExecValueForm state@(State { curr_expr = CurrExpr _ e})
+    | Nothing <- S.pop (exec_stack state)
+    , CurrExpr Return _ <- curr_expr state
+    , nullNRPC (non_red_path_conds state)
+    , (solving_sym_func_constraints state == SolvedFCs) || nullFC (sym_func_constraints state) =
+        case unApp e of
+            [_] -> True
+            Var (Id _ _):_ -> False
+            _ -> True
+    | otherwise = False
 
 isExecValueFormDisNonRedPC :: State t -> Bool
-isExecValueFormDisNonRedPC s = isExecValueForm $ s {non_red_path_conds = []}
+isExecValueFormDisNonRedPC s = isExecValueForm $ s {non_red_path_conds = emptyNRPCNonUniq}
 
 normalForm :: E.ExprEnv -> Expr -> Bool
 normalForm = normalForm' HS.empty
@@ -87,10 +89,10 @@ normalForm' looked eenv (App f a) = case unApp (App f a) of
     _ -> False
 normalForm' _ _ (Let _ _) = False
 normalForm' _ _ (Case _ _ _ _) = False
-normalForm' looked eenv (Cast e (t :~ _)) = not (hasFuncType t) && normalForm' looked eenv e
+normalForm' looked eenv (Cast e _) = normalForm' looked eenv e
 normalForm' _ _ (Tick _ _) = False
 normalForm' _ _ (NonDet _) = False
-normalForm' _ _ (SymGen _) = False
+normalForm' _ _ (SymGen _ _) = False
 normalForm' _ _ (Assume _ _ _) = False
 normalForm' _ _ (Assert _ _ _) = False
 normalForm' _ _ _ = True

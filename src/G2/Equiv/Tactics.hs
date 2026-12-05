@@ -58,7 +58,6 @@ import G2.Equiv.Types
 import Data.Either
 import Data.Either.Extra
 import qualified Data.HashMap.Lazy as HM
-import Data.Monoid ((<>))
 
 import G2.Execution.NormalForms
 import Control.Monad.Extra
@@ -94,8 +93,8 @@ validTotal s1 s2 ns hm =
       check (i, e) = (not $ (idName i) `elem` total_hs) || (totalExpr s2 ns [] e)
   in all check hm_list
 
-validTypes :: HM.HashMap Id Expr -> Bool
-validTypes hm = all (\((Id _ t), e) -> e T..:: t) $ HM.toList hm
+validTypes :: TyVarEnv -> HM.HashMap Id Expr -> Bool
+validTypes tv hm = all (\((Id _ t), e) -> typeOf tv e T..:: t) $ HM.toList hm
 
 restrictHelper :: StateET ->
                   StateET ->
@@ -103,7 +102,7 @@ restrictHelper :: StateET ->
                   Either [Lemma] (HM.HashMap Id Expr, HS.HashSet (Expr, Expr)) ->
                   Either [Lemma] (HM.HashMap Id Expr, HS.HashSet (Expr, Expr))
 restrictHelper s1 s2 ns hm_hs =
-    (\(hm, hs) -> if (validTotal s1 s2 ns hm) && (validTypes hm)
+    (\(hm, hs) -> if (validTotal s1 s2 ns hm) && (validTypes (tyvar_env s2) hm)
                               then Right (hm, hs)
                               else Left [])
     =<< A.moreRestrictive s1 s2 ns =<< hm_hs
@@ -131,7 +130,7 @@ checkObligations :: S.Solver solver =>
                     HS.HashSet (Expr, Expr) ->
                     IO (S.Result () () ())
 checkObligations solver s1 s2 obligation_set | not $ HS.null obligation_set =
-    case obligationWrap $ modifyASTs stripTicks obligation_set of
+    case obligationWrap $ stripAllTicks obligation_set of
         Nothing -> LA.applySolver solver P.empty s1 s2
         Just allPO -> LA.applySolver solver (P.insert allPO P.empty) s1 s2
   | otherwise = return $ S.UNSAT ()
@@ -179,8 +178,8 @@ moreRestrictivePair solver valid ns prev (s1, s2) | dc_path (track s1) == dc_pat
                                            && not (isSWHNF s2_))
                        $ concat possible_lemmas
 
-      mpc (PrevMatch _ (p1, p2) (hm, _) _) =
-          andM [LA.moreRestrictivePC solver p1 s1 hm, LA.moreRestrictivePC solver p2 s2 hm]
+      mpc (PrevMatch _ (p1, p2) (hm, obs) _) =
+          andM [LA.moreRestrictivePCSolver solver p1 s1 hm obs, LA.moreRestrictivePCSolver solver p2 s2 hm obs]
 
   possible_matches' <- filterM mpc possible_matches
   -- check obligations individually rather than as one big group
@@ -201,7 +200,7 @@ moreRestrictiveSingle solver ns s1 s2 = do
     case restrictHelper s1 s2 ns $ Right (HM.empty, HS.empty) of
         (Left l) -> return $ Left l
         Right (hm, obs) -> do
-            more_res_pc <- LA.moreRestrictivePC solver s1 s2 hm
+            more_res_pc <- LA.moreRestrictivePCSolver solver s1 s2 hm obs
             case more_res_pc of
                 False -> return $ Left []
                 True -> do
@@ -315,9 +314,9 @@ validCoinduction (p1, p2) (q1, q2) =
       dcq1 = dc_path $ track q1
       dcq2 = dc_path $ track q2
       consistent = dcp1 == dcp2 && dcq1 == dcq2
-      unguarded = all (not . isSWHNF) [p1, p2, q1, q2]
-      guarded = length dcp1 < length dcq1
-  in consistent && (guarded || unguarded)
+      unguarded_coind = all (not . isSWHNF) [p1, p2, q1, q2]
+      guarded_coind = length dcp1 < length dcq1
+  in consistent && (guarded_coind || unguarded_coind)
 
 backtrackOne :: StateH -> Maybe StateH
 backtrackOne sh =
@@ -589,7 +588,7 @@ replaceMoreRestrictiveSubExpr' solver ns lemma@(Lemma { lemma_lhs = lhs_s, lemma
 lemmaSound :: HS.HashSet Name -> StateET -> Lemma -> Bool
 lemmaSound ns s lem =
   let lkp n s_ = lookupConcOrSymBoth n (expr_env s_) (opp_env $ track s_) in
-  case unApp . modifyASTs stripTicks . LA.inlineEquiv lkp s ns $ getExpr s of
+  case unApp . stripAllTicks . LA.inlineEquiv lkp s ns $ getExpr s of
     Var (Id f _):_ ->
         let
             lem_vars = varNames $ LA.inlineEquiv lkp s ns $ getExpr (lemma_rhs lem)

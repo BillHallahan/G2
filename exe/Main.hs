@@ -1,23 +1,21 @@
-{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE FlexibleContexts, OverloadedStrings #-}
 
 module Main (main) where
 
 import G2.Translation.GHC (GeneralFlag(Opt_Hpc))
 
 import System.Environment
-import System.FilePath
 
+import Control.Monad
+import qualified Data.HashSet as HS
+import qualified Data.List as L
 import qualified Data.Map as M
 import Data.Maybe
-import Data.Monoid ((<>))
 import qualified Data.Text as T
-import qualified Data.Text.IO as T
-
-import G2.Lib.Printers
-
 import G2.Config
 import G2.Interface
 import G2.Language
+import G2.Language.HPC
 import G2.Translation
 
 main :: IO ()
@@ -27,10 +25,12 @@ main = do
 
 runWithArgs :: [String] -> IO ()
 runWithArgs as = do
-  let (_:_:tail_args) = as
+  let tail_args = case as of
+                      (_:_:xs) -> xs
+                      _ -> error "Invalid args, need at least three"
   (src, entry, m_assume, m_assert, config) <- getConfig
 
-  proj <- guessProj src
+  proj <- guessProj (includePaths config) src
 
   --Get args
   let m_reaches = mReaches tail_args
@@ -38,62 +38,45 @@ runWithArgs as = do
 
   let tentry = T.pack entry
 
-  _ <- doTimeout (timeLimit config) $ do
-    ((in_out, b), entry_f@(Id (Name _ mb_modname _ _) _)) <-
-        runG2FromFile [proj] [src] (fmap T.pack m_assume)
+  let gFlags = if measure_coverage config then [Opt_Hpc] else []
+      config' = if measure_coverage config then config { validate = True } else config
+
+  (in_out, init_state, _, time_outs, _, entry_f@(Id (Name _ mb_modname _ _) _), all_mods, _) <-
+        runG2FromFile proj [src] gFlags (fmap T.pack m_assume)
                   (fmap T.pack m_assert) (fmap T.pack m_reaches) 
                   (isJust m_assert || isJust m_reaches || m_retsTrue) 
-                  tentry simplTranslationConfig config
+                  tentry simplTranslationConfig config'
 
-    case validate config of
-        True -> do
-            r <- validateStates [proj] [src] (T.unpack $ fromJust mb_modname) entry [] [Opt_Hpc] in_out
-            if r then putStrLn "Validated" else putStrLn "There was an error during validation."
+  let (unspecified_output, spec_output) = L.partition (\ExecRes { final_state = s } -> getExpr s == Prim UnspecifiedOutput TyBottom) in_out
+  
+  let notValidated = filter (\ExecRes{validate_result = val_res} -> case val_res of
+                                                                    Invalid -> True
+                                                                    ValidationSrcError _ -> True
+                                                                    ValidationRTError -> True
+                                                                    _ -> False ) in_out
+  let timeouts = filter (\ExecRes{validate_result = val_res} -> case val_res of ValidationTimeout -> True; _ -> False) in_out
 
-            -- runHPC src (T.unpack $ fromJust mb_modname) entry in_out
-        False -> return ()
+  when (validate config') $ do
+    if null notValidated then putStrLn "Validated" else putStrLn "There was an error during validation."
+    unless (null timeouts) $ putStrLn ("Validate timeout count: " ++ show (length timeouts))
 
-    printFuncCalls config entry_f b in_out
+  reportTerminationResults time_outs config
 
-  return ()
+  when (print_num_post_call_func_arg config') $ do
+        putStrLn $ "Post call states: " ++ show (length spec_output)
+        putStrLn $ "Func arg states: " ++ show (length unspecified_output)
 
-printFuncCalls :: Config -> Id -> Bindings -> [ExecRes t] -> IO ()
-printFuncCalls config entry b =
-    mapM_ (\execr@(ExecRes { final_state = s}) -> do
-        let pg = mkPrettyGuide (exprNames $ conc_args execr)
-        let funcCall = printHaskellPG pg s
-                     . foldl (\a a' -> App a a') (Var entry) $ (conc_args execr)
-
-        let funcOut = printHaskellPG pg s $ (conc_out execr)
-
-        T.putStrLn $ funcCall <> " = " <> funcOut)
-
-ppStatePiece :: Bool -> String -> String -> IO ()
-ppStatePiece b n res =
-    case b of
-        True -> do
-            putStrLn $ "---" ++ n ++ "---"
-            putStrLn res
-            putStrLn ""
-        False -> return ()
-
-mIDir :: [String] -> Maybe String
-mIDir a = strArg "idir" a M.empty Just Nothing
+  when (measure_coverage config') $ do
+    runHPC src (measure_coverage_with config') (T.unpack $ fromJust mb_modname) entry 
+        (filter (\ExecRes{validate_result = val_res} -> case val_res of Valid -> True; _ -> False) in_out)
+    case in_out of
+        _:_ -> do
+          let reachable = reachesHPC all_mods (expr_env init_state) (Var entry_f)
+          putStrLn $ "Reachable ticks: " ++ show (HS.size reachable)
+        _ -> return ()
 
 mReturnsTrue :: [String] -> Bool
 mReturnsTrue a = boolArg "returns-true" a M.empty Off
 
-mAssume :: [String] -> Maybe String
-mAssume a = strArg "assume" a M.empty Just Nothing
-
-mAssert :: [String] -> Maybe String
-mAssert a = strArg "assert" a M.empty Just Nothing
-
 mReaches :: [String] -> Maybe String
 mReaches a = strArg "reaches" a M.empty Just Nothing
-
-mkLiquid :: [String] -> Maybe String
-mkLiquid a = strArg "liquid" a M.empty Just Nothing
-
-mkLiquidFunc :: [String] -> Maybe String
-mkLiquidFunc a = strArg "liquid-func" a M.empty Just Nothing

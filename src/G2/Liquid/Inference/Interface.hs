@@ -10,12 +10,13 @@ module G2.Liquid.Inference.Interface ( inferenceCheck
 import G2.Config.Config as G2
 import G2.Data.Timer
 import G2.Interface hiding (violated)
+import G2.Language.ArbValueGen
 import G2.Language.CallGraph
 import G2.Language.Expr
 import qualified G2.Language.ExprEnv as E
 import G2.Language.Naming
-import G2.Language.Support
-import G2.Language.Syntax
+import G2.Language.Support hiding (FuncConstraints, FuncConstraint, emptyFC, fromListFC, nullFC, toListFC)
+import G2.Language.Syntax hiding (Raise)
 import G2.Language.Typing
 import G2.Liquid.Config
 import G2.Liquid.ConvertCurrExpr
@@ -46,6 +47,7 @@ import qualified Data.HashSet as S
 import qualified Data.HashMap.Lazy as HM
 import Data.List
 import Data.Maybe
+import Data.Monoid (Any (..))
 import qualified Data.Text as T
 import qualified Data.Text.IO as T
 
@@ -88,15 +90,15 @@ inference' infconfig config g2lhconfig lhconfig ghci proj fp = do
     mapM_ (print . getQualifiers) ghci
 
     (lrs, g2config', g2lhconfig', infconfig', main_mod) <- getInitState proj fp ghci infconfig config g2lhconfig
-    let nls = getNameLevels main_mod lrs
+    let nls = getNameLevels (head main_mod) lrs
 
-    let ut = sharedTyConsEE (concat nls) (expr_env . G2LH.state . lr_state $ lrs)
+    let ut = sharedTyConsEE (tyvar_env . G2LH.state . lr_state $ lrs) (concat nls) (expr_env . G2LH.state . lr_state $ lrs)
 
     let configs = Configs { g2_config = g2config', g2lh_config = g2lhconfig', lh_config = lhconfig, inf_config = infconfig'}
         prog = newProgress
 
-    SomeSMTSolver solver <- getSMT g2config'
-    let infL = iterativeInference solver ghci main_mod lrs nls HM.empty emptyGS emptyFC ut
+    SomeSMTSolver solver <- getSMTConverter arbValue g2config'
+    let infL = iterativeInference solver ghci (head main_mod) lrs nls HM.empty emptyGS emptyFC ut
 
     (res, ev_timer, lvl_timer, loops) <- runInfStack configs prog infL -- runProgresser (runConfigs (runTimer infL timer) configs) prog
 
@@ -112,14 +114,13 @@ getInitState :: [FilePath]
              -> InferenceConfig
              -> G2.Config
              -> LHConfig
-             -> IO (LiquidReadyState, G2.Config, LHConfig, InferenceConfig, Maybe T.Text)
+             -> IO (LiquidReadyState, G2.Config, LHConfig, InferenceConfig, [Maybe T.Text])
 getInitState proj fp ghci infconfig config lhconfig = do
     let g2config = config { mode = Liquid
                           , steps = 2000 }
         transConfig = simplTranslationConfig { simpl = False }
-    (main_mod, exg2) <- translateLoaded proj fp transConfig g2config
-
-    let (lrs, g2config', lhconfig', infconfig') = initStateAndConfig exg2 main_mod g2config lhconfig infconfig ghci
+    (main_mod, exg2, nm, tnm) <- translateLoaded proj fp transConfig g2config
+    let (lrs, g2config', lhconfig', infconfig') = initStateAndConfig exg2 nm tnm main_mod g2config lhconfig infconfig ghci
     return (lrs, g2config', lhconfig', infconfig', main_mod)
 
 getNameLevels :: Maybe T.Text -> LiquidReadyState -> NameLevels
@@ -159,18 +160,14 @@ iterativeInference con ghci m_modname lrs nls meas_ex gs fc ut = do
         Env n_gs _ _ _ -> return $ Right n_gs
         Raise _ r_fc _ -> do
             incrMaxDepthI
-            -- We might be missing some internal GHC types from our deep_seq walkers
-            -- We filter them out to avoid an error
+            -- We might be missing some internal GHC types from our type_env
+             -- We filter them out to avoid an error
             let eenv = expr_env . G2LH.state $ lr_state lrs
                 chck = filter (\n -> 
-                                  case E.lookup n eenv of
-                                      Just e -> isJust $ 
-                                              mkStrict_maybe 
-                                              (deepseq_walkers $ lr_binding lrs) 
-                                              (Var (Id (Name "" Nothing 0 Nothing) (returnType e)))
-                                      Nothing -> False) (head nls)
+                                   case E.lookup n eenv of
+                                       Just e | TyCon tcn _ <- returnType $ typeOf (tyvar_env  . G2LH.state $ lr_state lrs) e -> isJust $ HM.lookup tcn (type_env  . G2LH.state $ lr_state lrs)  
+                                       _ -> False) (head nls)
             liftIO . putStrLn $ "head nls =  " ++ show (head nls)
-
             logEventStartM CExSE
             ref <- getCEx ghci m_modname lrs gs chck
             logEventEndM
@@ -449,6 +446,7 @@ incrCExAndTime :: Monad m => Name -> InfStack m (Either a (Maybe b, FuncConstrai
 incrCExAndTime (Name n m _ _) = do
     incrMaxCExI (n, m)
     incrMaxTimeI (n, m)
+    incrMaxCFI (n, m)
     return $ Right (Nothing, emptyFC) 
 
 calledByFunc :: LiquidReadyState -> Name -> [Name]
@@ -535,11 +533,13 @@ checkForCEx :: MonadIO m =>
             -> LiquidReadyState
             -> T.Text
             -> InfStack m [CounterExample]
-checkForCEx ghci m lrs n = do
-    liftIO . putStrLn $ "Checking CEx for " ++ T.unpack n
-    ((exec_res, _), _) <- runLHCExSearch n m lrs ghci
-    let exec_res' = filter (true_assert . final_state) exec_res
-    return $ map lhStateToCE exec_res'
+checkForCEx ghci m lrs n
+    |  T.take 1 n /= "$" = do
+        liftIO . putStrLn $ "Checking CEx for " ++ T.unpack n
+        ((exec_res, _), _) <- runLHCExSearch n m lrs ghci
+        let exec_res' = filter (true_assert . final_state) exec_res
+        return $ map lhStateToCE exec_res'
+    | otherwise = return []
 
 checkNewConstraints :: (InfConfigM m, MonadIO m) => [GhcInfo] -> LiquidReadyState -> [CounterExample] -> m (Either [CounterExample] FuncConstraints)
 checkNewConstraints ghci lrs cexs = do
@@ -557,7 +557,7 @@ updateMeasureExs meas_ex lrs ghci fcs =
                     let
                         clls = concatMap (\(mfc, hfc) -> mfc:hfc) $ allCalls fc
                         vls = concatMap (\c -> returns c:arguments c) clls 
-                        ex_poly = concat . concatMap extractValues . concatMap extractExprPolyBound $ vls
+                        ex_poly = concat . concatMap extractValues . concatMap (extractExprPolyBound (tyvar_env  . G2LH.state $ lr_state lrs))  $ vls
                     in
                     vls ++ ex_poly
                 ) (toListFC fcs)
@@ -769,8 +769,7 @@ hasArgError :: FuncCall -> Bool
 hasArgError = any isError . arguments
 
 isError :: Expr -> Bool
-isError (Prim Error _) = True
-isError (Prim Undefined _) = True
+isError e | Prim Error _:_ <- unApp e = True
 isError _ = False
 
 erHigherOrder :: ExecRes AbstractedInfo -> [HigherOrderFuncCall]

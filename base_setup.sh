@@ -1,5 +1,5 @@
-base_commit=b96cddf
-stubs_commit=3908605
+base_commit=4fc7146
+stubs_commit=4ff1c36
 
 get_base() {
 	printf "Updating $2\n"

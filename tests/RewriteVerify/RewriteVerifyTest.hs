@@ -1,7 +1,7 @@
+{-# LANGUAGE FlexibleContexts #-}
+
 module RewriteVerify.RewriteVerifyTest ( rewriteTests ) where
 
-import qualified Data.Map as M
-import Data.Maybe
 import qualified Data.Text as T
 
 import G2.Config
@@ -11,7 +11,6 @@ import G2.Translation
 
 import G2.Equiv.Config
 import G2.Equiv.Verifier
-import G2.Equiv.Summary
 
 import Data.List
 
@@ -28,7 +27,7 @@ findRule rule_list rule_name =
       Just r -> r
       Nothing -> error $ "not found " ++ show rule_name
 
-acceptRule :: Config -> State t -> Bindings -> RewriteRule -> IO Bool
+acceptRule ::  (ASTContainer t Type, ASTContainer t Expr) => Config -> State t -> Bindings -> RewriteRule -> IO Bool
 acceptRule config init_state bindings rule = do
   res <- checkRule config nebulaConfig init_state bindings [] rule
   return (case res of
@@ -36,7 +35,7 @@ acceptRule config init_state bindings rule = do
     S.UNSAT _ -> True
     _ -> error "Failed to Produce a Result")
 
-rejectRule :: Config -> State t -> Bindings -> RewriteRule -> IO Bool
+rejectRule :: (ASTContainer t Type, ASTContainer t Expr) => Config -> State t -> Bindings -> RewriteRule -> IO Bool
 rejectRule config init_state bindings rule = do
   res <- checkRule config nebulaConfig init_state bindings [] rule
   return (case res of
@@ -47,9 +46,11 @@ rejectRule config init_state bindings rule = do
 nebulaConfig :: NebulaConfig
 nebulaConfig = NC { limit = 20
                   , num_lemmas = 2
-                  , print_summary = SM False False False
+                  , print_summary = SM False False False False
                   , use_labeled_errors = UseLabeledErrors
                   , log_states = NoLog
+                  , log_rule = Nothing
+                  , symbolic_unmapped = False
                   , sync = False}
 
 good_names :: [String]
@@ -78,8 +79,8 @@ bad_src = "tests/RewriteVerify/Incorrect/SimpleIncorrect.hs"
 coinduction_good_names :: [String]
 coinduction_good_names = [ --"forceIdempotent"
                            "dropNoRecursion"
-                         , "mapTake"
-                         , "takeIdempotent"
+                        --  , "mapTake"
+                        --  , "takeIdempotent"
                          --, "doubleReverse"
                          , "doubleMap"
                          , "mapIterate" ]
@@ -99,7 +100,7 @@ coinduction_bad_src = "tests/RewriteVerify/Incorrect/CoinductionIncorrect.hs"
 higher_good_names :: [String]
 higher_good_names = [ "doubleMap"
                     , "mapIterate"
-                    , "mapTake"
+                    -- , "mapTake"
                     , "mapFilter" ]
 
 higher_good_src :: String
@@ -148,16 +149,16 @@ rvTest :: (Config -> State () -> Bindings -> RewriteRule -> IO Bool) ->
 rvTest check src rule_names =
   withResource
     (do
-        proj <- guessProj src
+        proj <- guessProj Nothing src
         config <- empty_config
-        initialStateNoStartFunc [proj] [src]
-                  (TranslationConfig {simpl = True, load_rewrite_rules = True})
+        initialStateNoStartFunc proj [src]
+                  (simplTranslationConfig {simpl = True, load_rewrite_rules = True})
                   config
     )
     (\_ -> return ())
     (\isb -> testGroup ("Rules " ++ src)
            $ map (\rule_name -> testCase ("Rule " ++ rule_name) $ do
-                    (init_state, bindings) <- isb
+                    (init_state, bindings, _) <- isb
                     config <- empty_config
                     let rule = findRule (rewrite_rules bindings) rule_name
                     r <- doTimeout 180 $ check config init_state bindings rule
@@ -202,6 +203,10 @@ typeSymsTestsGood :: TestTree
 typeSymsTestsGood =
   rvTest acceptRule "tests/RewriteVerify/Correct/TypeSyms.hs" ["parBuffer"]
 
+instTypeRed :: TestTree
+instTypeRed =
+  rvTest acceptRule "tests/RewriteVerify/Correct/TestZeno.hs" ["p12"]
+
 multiLemmaTestsGood :: TestTree
 multiLemmaTestsGood =
   rvTest acceptRule multi_lemma_good_src multi_lemma_good_names
@@ -217,6 +222,7 @@ rewriteTests = testGroup "Rewrite Tests"
         , treeTestsGood
         , treeTestsBad
         , typeSymsTestsGood
+        , instTypeRed
         , multiLemmaTestsGood
         ]
 

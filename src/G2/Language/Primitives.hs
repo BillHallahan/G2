@@ -28,11 +28,17 @@ module G2.Language.Primitives ( mkGe
                               , mkEqPrimType
                               , mkOrPrim
                               , mkImpliesPrim
-                              , mkNotPrim) where
+                              , mkNotPrim
+                              
+                              , mkStringAppend
+                              , mkSeqAppend
+                              , mkStringLen
+                              , mkSeqLen) where
 
 import qualified G2.Language.ExprEnv as E
 import G2.Language.KnownValues as KV
 import G2.Language.Syntax
+import qualified G2.Language.Typing as T
 
 mkGe :: KnownValues -> E.ExprEnv -> Expr
 mkGe kv eenv = eenv E.! (geFunc kv)
@@ -93,8 +99,8 @@ mkToInteger kv eenv = eenv E.! (toIntegerFunc kv)
 
 -- Primitives on primitive types
 mkEqPrimType :: Type -> KnownValues -> Expr
-mkEqPrimType t kv =
-    Prim Eq $ TyFun t (TyFun t (TyCon (KV.tyBool kv) TYPE))
+mkEqPrimType t kv | t == TyLitFloat ||  t == TyLitDouble = Prim FpEq $ TyFun t (TyFun t (TyCon (KV.tyBool kv) TYPE))
+mkEqPrimType t kv = Prim Eq $ TyFun t (TyFun t (TyCon (KV.tyBool kv) TYPE))
 
 mkEqPrimInt :: KnownValues -> Expr
 mkEqPrimInt = mkEqPrimType TyLitInt
@@ -133,3 +139,17 @@ mkNotPrim kv = Prim Not $ TyFun t (TyCon (KV.tyBool kv) TYPE)
 mkImpliesPrim :: KnownValues -> Expr
 mkImpliesPrim kv = Prim Implies $ TyFun t (TyFun t t)
     where t = (TyCon (KV.tyBool kv) TYPE)
+
+mkStringAppend :: KnownValues -> Expr
+mkStringAppend kv = mkSeqAppend (T.tyChar kv) kv
+
+mkSeqAppend :: Type -> KnownValues -> Expr
+mkSeqAppend t kv = Prim StrAppend $ TyFun pt (TyFun pt pt)
+    where pt = TyApp (T.tyList kv) t
+
+mkStringLen :: KnownValues -> Expr
+mkStringLen kv = mkSeqLen (T.tyChar kv) kv
+
+mkSeqLen :: Type -> KnownValues -> Expr
+mkSeqLen t kv = Prim StrLen $ TyFun pt TyLitInt
+    where pt = TyApp (T.tyList kv) t

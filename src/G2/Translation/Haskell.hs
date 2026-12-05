@@ -1,18 +1,10 @@
-{-# LANGUAGE CPP #-}
-{-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE TupleSections #-}
+{-# LANGUAGE CPP, MultiWayIf, OverloadedStrings, TupleSections #-}
 
 -- | Haskell Translation
 module G2.Translation.Haskell
     ( loadProj
     , guessProj
-    , hskToG2ViaModGuts
-    , hskToG2ViaModGutsFromFile
-    , hskToG2ViaCgGuts
     , hskToG2ViaCgGutsFromFile
-    , mkCgGutsClosure
-    , mkModDetailsClosure
-    , mkModGutsClosure
 
     , EnvModSumModGuts (..)
     , envModSumModGutsFromFile
@@ -20,10 +12,14 @@ module G2.Translation.Haskell
     , envModSumModGutsImports
 
     , mergeExtractedG2s
+    , mkBindTuple
+    , mkTyCon
+    , mkClass
+    , mkFamilyAxioms
+
     , mkExpr
-    , mkId
-    , mkIdUnsafe
     , mkName
+    , valNameLookup
     , mkTyConName
     , mkData
     , mkSpan
@@ -33,16 +29,22 @@ module G2.Translation.Haskell
     , readAllExtractedG2s
     , mergeFileExtractedG2s
     , findCabal
+    
+    , mkIdUnsafe
+    , mkTyConNameUnsafe
+    , mkDataUnsafe
     ) where
 
 import qualified G2.Language.TypeEnv as G2 (AlgDataTy (..))
 import qualified G2.Language.Syntax as G2
+import qualified G2.Language.Families as G2
 -- import qualified G2.Language.Typing as G2
 import qualified G2.Translation.TransTypes as G2
 
 import G2.Translation.GHC
 
 import Control.Monad
+import qualified Control.Monad.State.Strict as SM
 
 import qualified Data.Array as A
 import qualified Data.ByteString.Char8 as C
@@ -53,9 +55,12 @@ import Data.Maybe
 import qualified Data.HashMap.Lazy as HM
 import qualified Data.HashSet as HS
 import qualified Data.Text as T
-import Data.Tuple.Extra
+import qualified Data.Text.Encoding as T
+import qualified Data.Text.Encoding.Error as T
+import Data.Word
 import System.FilePath
 import System.Directory
+import G2.Language.AlgDataTy (ADTSource(..))
 
 -- Copying from Language.Typing so the thing we stuff into Ghc
 -- does not have to rely on Language.Typing, which depends on other things.
@@ -72,7 +77,10 @@ mkG2TyCon n ts k = mkG2TyApp $ G2.TyCon n k:ts
 
 equivMods :: HM.HashMap T.Text T.Text
 equivMods = HM.fromList
-            [ ("GHC.Classes2", "GHC.Classes")
+            [ ("GHC.BaseMonad", "GHC.Base")
+            , ("GHC.Classes2", "GHC.Classes")
+            , ("GHC.Exception.Type", "GHC.Exception")
+            , ("GHC.Stack.Types2", "GHC.Stack.Types")
             , ("GHC.Types2", "GHC.Types")
             , ("GHC.Integer2", "GHC.Integer")
 #if MIN_VERSION_GLASGOW_HASKELL(9,0,2,0)
@@ -80,24 +88,81 @@ equivMods = HM.fromList
 #else
             , ("GHC.Integer.Type2", "GHC.Integer.Type")
 #endif
+            , ("GHC.PrimSMT", "GHC.Prim")
             , ("GHC.Prim2", "GHC.Prim")
-#if MIN_VERSION_GLASGOW_HASKELL(9,6,0,0)
+#if MIN_VERSION_GLASGOW_HASKELL(9,10,0,0)
+            , ("GHC.Tuple2", "GHC.Tuple")
+#elif MIN_VERSION_GLASGOW_HASKELL(9,6,0,0)
             , ("GHC.Tuple2", "GHC.Tuple.Prim")
 #else
             , ("GHC.Tuple2", "GHC.Tuple")
 #endif
             , ("GHC.Magic2", "GHC.Magic")
             , ("GHC.CString2", "GHC.CString")
-            , ("Data.Map.Base", "Data.Map")]
+            , ("Data.Map.Base", "Data.Map")
 
-loadProj :: Maybe HscTarget -> [FilePath] -> [FilePath] -> [GeneralFlag] -> G2.TranslationConfig -> Ghc SuccessFlag
+#if MIN_VERSION_GLASGOW_HASKELL(9,0,0,0)
+            , ("GHC.IO.Handle.FD", "GHC.IO.StdHandles")
+#endif
+#if MIN_VERSION_GLASGOW_HASKELL(9,10,0,0)
+            , ("Control.Monad", "GHC.Internal.Control.Monad")
+            , ("Control.Exception.Base", "GHC.Internal.Control.Exception.Base")
+            , ("Data.IORef", "GHC.Internal.Data.IORef")
+            , ("Data.OldList", "GHC.Internal.Data.OldList")
+            , ("Data.Typeable", "GHC.Internal.Data.Typeable")
+            , ("Data.Typeable.Internal", "GHC.Internal.Data.Typeable.Internal")
+            , ("Data.Tuple", "GHC.Internal.Data.Tuple")
+            , ("GHC.Internal.Control.Monad.Fix", "Control.Monad.Fix")
+            , ("GHC.Internal.Control.Monad.Zip", "Control.Monad.Zip")
+            , ("GHC.Internal.Data.Type.Equality", "Data.Type.Equality")
+            , ("GHC.Internal.Enum", "GHC.Enum")
+            , ("GHC.Internal.Err", "GHC.Err")
+            , ("GHC.Internal.Exception", "GHC.Exception")
+            , ("GHC.Internal.Base", "GHC.Base")
+            , ("GHC.Internal.Data.Foldable", "Data.Foldable")
+            , ("GHC.Internal.Data.Function", "Data.Function")
+            , ("GHC.Internal.Data.Functor.Identity", "Data.Functor.Identity")
+            , ("GHC.Internal.Data.Semigroup.Internal", "Data.Semigroup.Internal")
+            , ("GHC.Internal.Data.Maybe", "Data.Maybe")
+            , ("GHC.Internal.Exception.Type", "GHC.Exception")
+            , ("GHC.Internal.Functor.ZipList", "Control.Applicative")
+            , ("GHC.Internal.IO", "GHC.IO")
+            , ("GHC.Internal.List", "GHC.List")
+            , ("GHC.Internal.Maybe", "GHC.Maybe")
+            , ("GHC.Internal.Num", "GHC.Num")
+            , ("GHC.Internal.Show", "GHC.Show")
+            , ("GHC.Internal.Stack.Types", "GHC.Stack.Types")
+            , ("GHC.Arr", "GHC.Internal.Arr")
+            , ("GHC.Char", "GHC.Internal.Char")
+            , ("Data.Either", "GHC.Internal.Data.Either")
+            , ("GHC.Float", "GHC.Internal.Float")
+            , ("GHC.IO.Handle.Text", "GHC.Internal.IO.Handle.Text")
+            , ("GHC.IO.Handle.FD", "GHC.Internal.IO.StdHandles")
+            , ("GHC.IORef", "GHC.Internal.IORef")
+            , ("GHC.IO.Unsafe", "GHC.Internal.IO.Unsafe")
+            , ("GHC.Ix", "GHC.Internal.Ix")
+            , ("GHC.Read", "GHC.Internal.Read")
+            , ("GHC.Real", "GHC.Internal.Real")
+            , ("GHC.ST", "GHC.Internal.ST")
+            , ("GHC.STRef", "GHC.Internal.STRef")
+            , ("GHC.Unicode", "GHC.Internal.Unicode")
+            , ("System.IO", "GHC.Internal.System.IO")
+            , ("Text.Read", "GHC.Internal.Text.Read")
+#endif
+            ]
+
+loadProj :: GhcMonad m => Maybe HscTarget -> [FilePath] -> [FilePath] -> [GeneralFlag] -> G2.TranslationConfig -> m SuccessFlag
 loadProj hsc proj src gflags tr_con = do
     beta_flags <- getSessionDynFlags
-    let gen_flags = gflags
+    let gen_flags = if G2.hpc_ticks tr_con then Opt_Hpc:gflags else gflags
+        gen_flags' = Opt_IgnoreAsserts:gen_flags
 
     let init_beta_flags = gopt_unset beta_flags Opt_StaticArgumentTransformation
 
-    let beta_flags' = foldl' gopt_set init_beta_flags gen_flags
+    let beta_flags' = foldl' gopt_set init_beta_flags gen_flags'
+    let headError xs = case xs of
+                           (x:_) -> x
+                           _ -> error "loadProj: empty list"
     let dflags = beta_flags' {
 #if MIN_VERSION_GLASGOW_HASKELL(9,6,0,0)
                                backend = case hsc of
@@ -135,8 +200,8 @@ loadProj hsc proj src gflags tr_con = do
                              , simplPhases = if G2.simpl tr_con then simplPhases beta_flags' else 0
                              , maxSimplIterations = if G2.simpl tr_con then maxSimplIterations beta_flags' else 0
 
-                             , hpcDir = head proj}    
-        dflags' = setIncludePaths proj dflags
+                             , hpcDir = headError proj }
+        dflags' = dflags { includePaths = addQuoteInclude (includePaths dflags) proj }
 
     _ <- setSessionDynFlags dflags'
 #if MIN_VERSION_GLASGOW_HASKELL(9,3,0,0)
@@ -146,13 +211,6 @@ loadProj hsc proj src gflags tr_con = do
 #endif
     _ <- setTargets targets
     load LoadAllTargets
-
-setIncludePaths :: [FilePath] -> DynFlags -> DynFlags
-#if __GLASGOW_HASKELL__ < 806
-setIncludePaths proj dflags = dflags { includePaths = proj ++ includePaths dflags }
-#else
-setIncludePaths proj dflags = dflags { includePaths = addQuoteInclude (includePaths dflags) proj }
-#endif
 
 -- Compilation pipeline with CgGuts
 hskToG2ViaCgGutsFromFile :: Maybe HscTarget
@@ -172,26 +230,27 @@ hskToG2ViaEMS :: G2.TranslationConfig
               -> G2.TypeNameMap
               -> IO (G2.NameMap, G2.TypeNameMap, G2.ExtractedG2)
 hskToG2ViaEMS tr_con (EnvModSumModGuts env _ modgutss) nm tm = do
-  closures <- mkCgGutsModDetailsClosures tr_con env modgutss
-  let (nm', tm', ex_g2) = hskToG2ViaCgGuts nm tm closures tr_con
+  simplgutss <- mapM (if G2.simpl tr_con then hscSimplify env [] else return . id) modgutss
+
+#if MIN_VERSION_GLASGOW_HASKELL(9,3,0,0)
+  tidy_opts <- initTidyOpts env
+  tidys <- mapM (tidyProgram tidy_opts) simplgutss
+#else
+  tidys <- mapM (tidyProgram env) simplgutss
+#endif
+
+  let pairs = map (\((cg, md), mg) -> ( mkCgGutsClosure (mg_binds mg) cg md
+                                      , mkModDetailsClosure (mg_deps mg) md)) $ zip tidys simplgutss
+
+  let (ex_g2, (nm', tm')) = SM.runState (do
+        exg2s <- mapM (\(c, m) -> do
+                            let mgcc = cgGutsModDetailsClosureToModGutsClosure c m
+                            g2 <- modGutsClosureToG2 mgcc tr_con
+                            return g2)
+                 pairs
+        return $ mergeExtractedG2s exg2s
+        ) (nm, tm)
   return (nm', tm', ex_g2)
-
-
-
-hskToG2ViaCgGuts :: G2.NameMap
-  -> G2.TypeNameMap
-  -> [(G2.CgGutsClosure, G2.ModDetailsClosure)]
-  -> G2.TranslationConfig
-  -> (G2.NameMap, G2.TypeNameMap, G2.ExtractedG2)
-hskToG2ViaCgGuts nm tm pairs tr_con = do
-  let (nm2, tm2, exg2s) = foldr (\(c, m) (nm', tm', exs) ->
-                            let mgcc = cgGutsModDetailsClosureToModGutsClosure c m in
-                            let (nm'', tm'', g2) = modGutsClosureToG2 nm' tm' mgcc tr_con in
-                              (nm'', tm'', g2 : exs))
-                            (nm, tm, [])
-                            pairs in
-    (nm2, tm2, mergeExtractedG2s exg2s)
-
 
 cgGutsModDetailsClosureToModGutsClosure :: G2.CgGutsClosure -> G2.ModDetailsClosure -> G2.ModGutsClosure
 cgGutsModDetailsClosureToModGutsClosure cg md =
@@ -201,6 +260,7 @@ cgGutsModDetailsClosureToModGutsClosure cg md =
     , G2.mgcc_tycons = G2.cgcc_tycons cg
     , G2.mgcc_breaks = G2.cgcc_breaks cg
     , G2.mgcc_cls_insts = G2.mdcc_cls_insts md
+    , G2.mgcc_fam_insts = G2.mdcc_fam_insts md
     , G2.mgcc_type_env = G2.mdcc_type_env md
     , G2.mgcc_exports = G2.mdcc_exports md
     , G2.mgcc_deps = G2.mdcc_deps md
@@ -213,7 +273,7 @@ data EnvModSumModGuts = EnvModSumModGuts HscEnv [ModSummary] [ModGuts]
 envModSumModGutsFromFile :: Maybe HscTarget
                          -> [FilePath]
                          -> [FilePath]
-                         -> G2.TranslationConfig 
+                         -> G2.TranslationConfig
                          -> IO EnvModSumModGuts
 envModSumModGutsFromFile hsc proj src tr_con =
   runGhc (Just libdir) $ do
@@ -231,188 +291,92 @@ envModSumModGutsFromFile hsc proj src tr_con =
 envModSumModGutsImports :: EnvModSumModGuts -> [String]
 envModSumModGutsImports (EnvModSumModGuts _ ms _) = concatMap (map (\(_, L _ m) -> moduleNameString m) . ms_textual_imps) ms
 
-mkCgGutsModDetailsClosures :: G2.TranslationConfig -> HscEnv -> [ModGuts] -> IO [( G2.CgGutsClosure, G2.ModDetailsClosure)]
-#if __GLASGOW_HASKELL__ < 806
-mkCgGutsModDetailsClosures tr_con env modgutss = do
-  simplgutss <- mapM (if G2.simpl tr_con then hscSimplify env else return . id) modgutss
-  tidys <- mapM (tidyProgram env) simplgutss
-  let pairs = map (\((cg, md), mg) -> ( mkCgGutsClosure (mg_binds mg) cg
-                                          , mkModDetailsClosure (mg_deps mg) md)) $ zip tidys simplgutss
-  return pairs
-#else
-mkCgGutsModDetailsClosures tr_con env modgutss = do
-  simplgutss <- mapM (if G2.simpl tr_con then hscSimplify env [] else return . id) modgutss
-
-#if MIN_VERSION_GLASGOW_HASKELL(9,3,0,0)
-  tidy_opts <- initTidyOpts env
-  tidys <- mapM (tidyProgram tidy_opts) simplgutss
-#else
-  tidys <- mapM (tidyProgram env) simplgutss
-#endif
-
-  let pairs = map (\((cg, md), mg) -> ( mkCgGutsClosure (mg_binds mg) cg
-                                      , mkModDetailsClosure (mg_deps mg) md)) $ zip tidys simplgutss
-  return pairs
-#endif
-
--- | The core program in the CgGuts does not include local rules after tidying.
--- As such, we pass in the CoreProgram from the ModGuts
-mkCgGutsClosure :: CoreProgram -> CgGuts -> G2.CgGutsClosure
-mkCgGutsClosure bndrs cgguts =
+-- | Extract information from GHC into a form that G2 can process.
+mkCgGutsClosure :: CoreProgram -> CgGuts -> ModDetails -> G2.CgGutsClosure
+mkCgGutsClosure binds cgguts md =
+  let
+      binds_rules = concatMap ruleInfoRules
+                  . map ruleInfo
+                  . map idInfo 
+                  . concatMap bindersOf $ binds
+  in
   G2.CgGutsClosure
     { G2.cgcc_mod_name = Just $ moduleNameString $ moduleName $ cg_module cgguts
     , G2.cgcc_binds = cg_binds cgguts
     , G2.cgcc_breaks = cg_modBreaks cgguts
     , G2.cgcc_tycons = cg_tycons cgguts
-    , G2.cgcc_rules = concatMap ruleInfoRules . map ruleInfo . map idInfo 
-                            . concatMap bindersOf $ bndrs }
+    -- Getting all rules is complicated by GHC's build process.  GHC goes through a "tidying"
+    -- process, which performs various transformation on the Core code. Unfortunately:
+    --    1) The core program in the CgGuts does not include rules after tidying.
+    --    2) The ModDetails does not include all rules after tidying.
+    --    3) Names of functions in rules in the original CoreProgram may have been changed by bindings
+    --       (in which case it seems like those rules ARE in the ModDetails.)
+    -- We can't just take the rules from the ModDetails, because some are eliminated during tidying.
+    -- But we can't just take the rules from the original CoreProgram, because they might have function/variables
+    -- names that no longer exist.
+    -- As such, we keep:
+    --    1) Rules from the ModDetails
+    --    2) Rules from the CoreProgram, IF a rule with the same name is not in ModDetails
+    , G2.cgcc_rules = nubBy (\r1 r2 -> ru_name r1 == ru_name r2) (md_rules md ++ binds_rules) }
 
 
 mkModDetailsClosure :: Dependencies -> ModDetails -> G2.ModDetailsClosure
 mkModDetailsClosure deps moddet =
   G2.ModDetailsClosure
     { G2.mdcc_cls_insts = getClsInst moddet
+    , G2.mdcc_fam_insts = md_fam_insts moddet
     , G2.mdcc_type_env = md_types moddet
     , G2.mdcc_exports = exportedNames moddet
     , G2.mdcc_deps = getModuleNames deps
     }
 
-
-
 -- Compilation pipeline with ModGuts
-hskToG2ViaModGutsFromFile :: Maybe HscTarget
-  -> [FilePath]
-  -> [FilePath]
-  -> G2.NameMap
-  -> G2.TypeNameMap
-  -> G2.TranslationConfig
-  -> IO (G2.NameMap, G2.TypeNameMap, G2.ExtractedG2)
-hskToG2ViaModGutsFromFile hsc proj src nm tm tr_con = do
-  closures <- mkModGutsClosuresFromFile hsc proj src tr_con
-  return $ hskToG2ViaModGuts nm tm closures tr_con
-   
-
-hskToG2ViaModGuts :: G2.NameMap
-  -> G2.TypeNameMap
-  -> [G2.ModGutsClosure]
-  -> G2.TranslationConfig
-  -> (G2.NameMap, G2.TypeNameMap, G2.ExtractedG2)
-hskToG2ViaModGuts nm tm modgutss tr_con =
-  let (nm2, tm2, exg2s) = foldr (\m (nm', tm', cls) ->
-                                let (nm'', tm'', mc) = modGutsClosureToG2 nm' tm' m tr_con in
-                                  (nm'', tm'', mc : cls))
-                                (nm, tm, [])
-                                modgutss in
-    (nm2, tm2, mergeExtractedG2s exg2s)
-
-
-
-
-modGutsClosureToG2 :: G2.NameMap
-  -> G2.TypeNameMap
-  -> G2.ModGutsClosure
-  -> G2.TranslationConfig
-  -> (G2.NameMap, G2.TypeNameMap, G2.ExtractedG2)
-modGutsClosureToG2 nm tm mgcc tr_con =
-  let breaks = G2.mgcc_breaks mgcc in
+modGutsClosureToG2 :: G2.ModGutsClosure
+                   -> G2.TranslationConfig
+                   -> G2.NamesM G2.ExtractedG2
+modGutsClosureToG2 mgcc tr_con = do
+  let breaks = G2.mgcc_breaks mgcc
   -- Do the binds
-  let (nm2, binds) = foldr (\b (nm', bs) ->
-                              let (nm'', bs') = mkBinds nm' tm breaks b in
-                                (nm'', bs `HM.union` bs'))
-                           (nm, HM.empty)
-                           (G2.mgcc_binds mgcc) in
+  binds <- foldM (\bs b -> do
+                          bs' <- mkBinds breaks b
+                          return $ bs `HM.union` bs')
+                 HM.empty
+                 (G2.mgcc_binds mgcc)
   -- Do the tycons
-  let raw_tycons = G2.mgcc_tycons mgcc ++ typeEnvTyCons (G2.mgcc_type_env mgcc) in
-  let (nm3, tm2, tycons) = foldr (\tc (nm', tm', tcs) ->
-                                  let ((nm'', tm''), n, mb_t) = mkTyCon nm' tm' tc in
-                                    (nm'', tm'', maybe tcs (\t -> HM.insert n t tcs) mb_t))
-                                (nm2, tm, HM.empty)
-                                raw_tycons in
+  let raw_tycons = G2.mgcc_tycons mgcc ++ typeEnvTyCons (G2.mgcc_type_env mgcc)
+  tycons <- foldM (\tcs tc -> do
+                        (n, mb_t) <- mkTyCon tc
+                        return $ maybe tcs (\t -> HM.insert n t tcs) mb_t)
+                      HM.empty
+                      raw_tycons
   -- Do the class
-  let classes = map (mkClass nm3 tm2) $ G2.mgcc_cls_insts mgcc in
+  classes <- mapM mkClass $ G2.mgcc_cls_insts mgcc
+
+  -- Do the data/type families
+  fam_tycons <- mapM mkFamilyAxiomsTyCons raw_tycons
+  fam_open <- mapM mkFamilyAxioms (G2.mgcc_fam_insts mgcc)
 
   -- Do the rules
-  let rules = if G2.load_rewrite_rules tr_con
-                  then mapMaybe (mkRewriteRule nm3 tm2 breaks) $ G2.mgcc_rules mgcc
-                  else [] in
+  rules <- if G2.load_rewrite_rules tr_con
+                  then mapM (mkRewriteRule breaks) $ G2.mgcc_rules mgcc
+                  else return []
 
   -- Do the exports
-  let exports = G2.mgcc_exports mgcc in
-  let deps = fmap T.pack $ G2.mgcc_deps mgcc in
-    (nm3, tm2,
-        G2.ExtractedG2
-          { G2.exg2_mod_names = [fmap T.pack $ G2.mgcc_mod_name mgcc]
-          , G2.exg2_binds = binds
-          , G2.exg2_tycons = tycons
-          , G2.exg2_classes = classes
-          , G2.exg2_exports = exports
-          , G2.exg2_deps = deps
-          , G2.exg2_rules = rules })
-  
-
-mkModGutsClosuresFromFile :: Maybe HscTarget
-  -> [FilePath]
-  -> [FilePath]
-  -> G2.TranslationConfig
-  -> IO [G2.ModGutsClosure]
-mkModGutsClosuresFromFile hsc proj src tr_con = do
-  (env, modgutss) <- runGhc (Just libdir) $ do
-      _ <- loadProj hsc proj src [] tr_con
-      env <- getSession
-
-      mod_graph <- getModuleGraph
-
-      let msums = convertModuleGraph mod_graph
-      parsed_mods <- mapM parseModule msums
-
-      typed_mods <- mapM typecheckModule parsed_mods
-      desug_mods <- mapM desugarModule typed_mods
-      return (env, map coreModule desug_mods)
-
-  if G2.simpl tr_con then do
-    simpls <- mapM (hscSimplifyC env) modgutss
-    mapM (mkModGutsClosure env) simpls
-  else do
-    mapM (mkModGutsClosure env) modgutss
+  let exports = G2.mgcc_exports mgcc
+  let deps = fmap T.pack $ G2.mgcc_deps mgcc
+  return (G2.ExtractedG2
+            { G2.exg2_mod_names = [fmap T.pack $ G2.mgcc_mod_name mgcc]
+            , G2.exg2_binds = binds
+            , G2.exg2_tycons = tycons
+            , G2.exg2_classes = classes
+            , G2.exg2_axioms = concat fam_tycons ++ fam_open
+            , G2.exg2_exports = exports
+            , G2.exg2_deps = deps
+            , G2.exg2_rules = catMaybes rules })
 
 {-# INLINE convertModuleGraph #-}
 convertModuleGraph :: ModuleGraph -> [ModSummary]
-#if __GLASGOW_HASKELL__ < 806
-convertModuleGraph = id
-#else
 convertModuleGraph = mgModSummaries
-#endif
-
-{-# INLINE hscSimplifyC #-}
-hscSimplifyC :: HscEnv -> ModGuts -> IO ModGuts
-#if __GLASGOW_HASKELL__ < 806
-hscSimplifyC = hscSimplify
-#else
-hscSimplifyC env = hscSimplify env []
-#endif
-
-
--- This one will need to do the Tidy program stuff
-mkModGutsClosure :: HscEnv -> ModGuts -> IO G2.ModGutsClosure
-mkModGutsClosure env modguts = do
-#if MIN_VERSION_GLASGOW_HASKELL(9,3,0,0)
-  tidy_opts <- initTidyOpts env
-  (cgguts, moddets) <- tidyProgram tidy_opts modguts
-#else
-  (cgguts, moddets) <- tidyProgram env modguts
-#endif
-  return
-    G2.ModGutsClosure
-      { G2.mgcc_mod_name = Just $ moduleNameString $ moduleName $ cg_module cgguts
-      , G2.mgcc_binds = cg_binds cgguts
-      , G2.mgcc_tycons = cg_tycons cgguts
-      , G2.mgcc_breaks = cg_modBreaks cgguts
-      , G2.mgcc_cls_insts = getClsInst moddets
-      , G2.mgcc_type_env = md_types moddets
-      , G2.mgcc_exports = exportedNames moddets
-      , G2.mgcc_deps = getModuleNames $ mg_deps modguts
-      , G2.mgcc_rules = mg_rules modguts
-      }
 
 getClsInst :: ModDetails -> [ClsInst]
 #if MIN_VERSION_GLASGOW_HASKELL(9,3,0,0)
@@ -440,6 +404,7 @@ mergeExtractedG2s (g2:g2s) =
       , G2.exg2_binds = G2.exg2_binds g2 `HM.union` G2.exg2_binds g2'
       , G2.exg2_tycons = G2.exg2_tycons g2 `HM.union` G2.exg2_tycons g2'
       , G2.exg2_classes = G2.exg2_classes g2 ++ G2.exg2_classes g2'
+      , G2.exg2_axioms = G2.exg2_axioms g2 ++ G2.exg2_axioms g2'
       , G2.exg2_exports = G2.exg2_exports g2 ++ G2.exg2_exports g2'
       , G2.exg2_deps = G2.exg2_deps g2 ++ G2.exg2_deps g2'
       , G2.exg2_rules = G2.exg2_rules g2 ++ G2.exg2_rules g2' }
@@ -447,35 +412,39 @@ mergeExtractedG2s (g2:g2s) =
 ----------------
 -- Translating the individual components in CoreSyn, etc into G2 Core
 
-mkBinds :: G2.NameMap -> G2.TypeNameMap -> Maybe ModBreaks -> CoreBind -> (G2.NameMap, HM.HashMap G2.Name G2.Expr)
-mkBinds nm tm mb (NonRec var expr) = 
-    let
-        (i, nm') = mkIdUpdatingNM var nm tm
-    in
-    (nm', HM.singleton (G2.idName i) (mkExpr nm' tm mb expr))
-mkBinds nm tm mb (Rec ves) =
-    second (HM.fromList) $
-        mapAccumR (\nm' (v, e) ->
-                    let
-                        (i, nm'') = mkIdUpdatingNM v nm' tm
-                    in
-                    (nm'', (G2.idName i, mkExpr nm'' tm mb e))
-                ) nm ves
+mkBinds :: Maybe ModBreaks -> CoreBind -> G2.NamesM (HM.HashMap G2.Name G2.Expr)
+mkBinds mb (NonRec var expr) = do
+    (n, e) <- mkBindTuple mb var expr
+    return $ HM.singleton n e
+mkBinds mb (Rec ves) =
+    HM.fromList <$> mapM (uncurry (mkBindTuple mb)) ves
 
-mkExpr :: G2.NameMap -> G2.TypeNameMap -> Maybe ModBreaks -> CoreExpr -> G2.Expr
-mkExpr nm tm _ (Var var) = G2.Var (mkIdLookup var nm tm)
-mkExpr _ _ _ (Lit lit) = G2.Lit (mkLit lit)
-mkExpr nm tm mb (App fxpr axpr) = G2.App (mkExpr nm tm mb fxpr) (mkExpr nm tm mb axpr)
-mkExpr nm tm mb (Lam var expr) = G2.Lam (mkLamUse var) (mkId tm var) (mkExpr nm tm mb expr)
-mkExpr nm tm mb (Let bnd expr) = G2.Let (mkBind nm tm mb bnd) (mkExpr nm tm mb expr)
-mkExpr nm tm mb (Case mxpr var t alts) = G2.Case (mkExpr nm tm mb mxpr) (mkId tm var) (mkType tm t) (mkAlts nm tm mb alts)
-mkExpr nm tm mb (Cast expr c) =  G2.Cast (mkExpr nm tm mb expr) (mkCoercion tm c)
-mkExpr _  tm _ (Coercion c) = G2.Coercion (mkCoercion tm c)
-mkExpr nm tm mb (Tick t expr) =
+{-# INLINE mkBindTuple #-}
+mkBindTuple :: Monad m => Maybe ModBreaks -> Var -> CoreExpr -> G2.NamesT m (G2.Name, G2.Expr)
+mkBindTuple mb var expr = do
+    i <- mkIdLookup var
+    e <- mkExpr mb expr
+    return $ (G2.idName i, e)
+
+mkExpr :: Monad m => Maybe ModBreaks -> CoreExpr -> G2.NamesT m G2.Expr
+mkExpr _ (Var var) = return . G2.Var =<< mkIdLookup var
+mkExpr _ (Lit lit) = return $ G2.Lit (mkLit lit)
+mkExpr mb (App fxpr axpr) = liftM2 G2.App (mkExpr mb fxpr) (mkExpr mb axpr)
+mkExpr mb (Lam var expr) = liftM2 (G2.Lam (mkLamUse var)) (valId var) (mkExpr mb expr)
+mkExpr mb (Let bnd expr) = liftM2 G2.Let (mkBind mb bnd) (mkExpr mb expr)
+mkExpr mb (Case mxpr var t alts) = do
+    bindee <- mkExpr mb mxpr
+    binder <- valId var
+    ty <- mkType t
+    as <- mkAlts mb alts
+    return $ G2.Case bindee binder ty as
+mkExpr mb (Cast expr c) =  liftM2 G2.Cast (mkExpr mb expr) (mkCoercion c)
+mkExpr _ (Coercion c) = liftM G2.Coercion (mkCoercion c)
+mkExpr mb (Tick t expr) =
     case createTickish mb t of
-        Just t' -> G2.Tick t' $ mkExpr nm tm mb expr
-        Nothing -> mkExpr nm tm mb expr
-mkExpr _ tm _ (Type ty) = G2.Type (mkType tm ty)
+        Just t' -> return . G2.Tick t' =<< mkExpr mb expr
+        Nothing -> mkExpr mb expr
+mkExpr _ (Type ty) = liftM G2.Type (mkType ty)
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
 createTickish :: Maybe ModBreaks -> GenTickish i -> Maybe G2.Tickish
@@ -486,6 +455,8 @@ createTickish (Just mb) (Breakpoint {breakpointId = bid}) =
     case mkSpan $ modBreaks_locs mb A.! bid of
         Just s -> Just $ G2.Breakpoint $ s
         Nothing -> Nothing
+createTickish _ (HpcTick { tickModule = md, tickId = i}) =
+    Just . G2.HpcTick (fromIntegral i) . T.pack . moduleNameString $ moduleName md
 createTickish _ _ = Nothing
 
 mkLamUse :: Id -> G2.LamUse
@@ -493,59 +464,69 @@ mkLamUse v
     | isTyVar v = G2.TypeL
     | otherwise = G2.TermL
 
-mkId :: G2.TypeNameMap -> Id -> G2.Id
-mkId tm vid = G2.Id ((mkName . varName) vid) ((mkType tm . varType) vid)
+valId :: Monad m => Id -> G2.NamesT m G2.Id
+valId vid = liftM2 G2.Id (valNameLookup . varName $ vid) (mkType . varType $ vid)
 
--- Makes an Id, not respecting UniqueIds
-mkIdUnsafe :: Id -> G2.Id
-mkIdUnsafe vid = G2.Id ((mkName . varName) vid) (mkType HM.empty . varType $ vid)
+typeId :: Monad m => Id -> G2.NamesT m G2.Id
+typeId vid = liftM2 G2.Id (typeNameLookup . varName $ vid) (mkType . varType $ vid)
 
-mkIdLookup :: Id -> G2.NameMap -> G2.TypeNameMap -> G2.Id
-mkIdLookup i nm tm =
-    let
-        n = mkNameLookup (varName i) nm
-        t = mkType tm . varType $ i
-    in
-    G2.Id n t
-
-mkIdUpdatingNM :: Id -> G2.NameMap -> G2.TypeNameMap -> (G2.Id, G2.NameMap)
-mkIdUpdatingNM vid nm tm =
-    let
-        n@(G2.Name n' m _ _) = flip mkNameLookup nm . varName $ vid
-        i = G2.Id n ((mkType tm . varType) vid)
-
-        nm' = HM.insert (n', m) n nm
-    in
-    (i, nm')
+mkIdLookup :: Monad m => Id -> G2.NamesT m G2.Id
+mkIdLookup i = do
+    n <- valNameLookup (varName i)
+    t <- mkType . varType $ i
+    return $ G2.Id n t
 
 mkName :: Name -> G2.Name
 mkName name = G2.Name occ mdl unq sp
   where
-    occ = T.pack . occNameString . nameOccName $ name
-    unq = (getKey . nameUnique) name
+    occ = T.decodeUtf8With T.lenientDecode . bytesFS . getOccFS $ name
+    unq = convertUnq . getKey . nameUnique $ name
     mdl = case nameModule_maybe name of
               Nothing -> Nothing
-              Just md -> switchModule (T.pack . moduleNameString . moduleName $ md)
+              Just md -> switchModule (T.decodeUtf8With T.lenientDecode . bytesFS . moduleNameFS . moduleName $ md)
 
     sp = mkSpan $ getSrcSpan name
 
-mkNameLookup :: Name -> G2.NameMap -> G2.Name
-mkNameLookup name nm =
+valNameLookup :: Monad m => Name -> G2.NamesT m G2.Name
+valNameLookup n = do
+    (nm, tm) <- SM.get
+    (n', nm') <- nameLookup nm n
+    SM.put (nm', tm)
+    return n'
+
+typeNameLookup :: Monad m => Name -> G2.NamesT m G2.Name
+typeNameLookup n = do
+    (nm, tm) <- SM.get
+    (n', tm') <- nameLookup tm n
+    SM.put (nm, tm')
+    return n'
+
+nameLookup :: Monad m => HM.HashMap (T.Text, Maybe T.Text) G2.Name -> Name -> G2.NamesT m (G2.Name, HM.HashMap (T.Text, Maybe T.Text) G2.Name)
+nameLookup nm name = do
     -- We only lookup in the G2.NameMap if the Module name is not Nothing
     -- Internally, a module may use multiple variables with the same name and a module Nothing
-    case mdl of
-        Nothing -> G2.Name occ mdl unq sp
-        _ -> case HM.lookup (occ, mdl) nm of
-                Just (G2.Name n' m i _) -> G2.Name n' m i sp
-                Nothing -> G2.Name occ mdl unq sp
+    return $ case mdl of
+                  Nothing -> (G2.Name occ mdl unq sp, nm)
+                  _ -> case HM.lookup (occ, mdl) nm of
+                          Just (G2.Name n' m i _) -> (G2.Name n' m i sp, nm)
+                          Nothing -> let n = G2.Name occ mdl unq sp in (n, HM.insert (occ, mdl) n nm)
     where
-        occ = T.pack . occNameString . nameOccName $ name
-        unq = getKey . nameUnique $ name
+        occ = T.decodeUtf8With T.lenientDecode . bytesFS . getOccFS $ name
+        unq = convertUnq . getKey . nameUnique $ name
         mdl = case nameModule_maybe name of
                   Nothing -> Nothing
-                  Just md -> switchModule (T.pack . moduleNameString . moduleName $ md)
+                  Just md -> switchModule (T.decodeUtf8With T.lenientDecode . bytesFS . moduleNameFS . moduleName $ md)
 
         sp = mkSpan $ getSrcSpan name
+
+{-# INLINE convertUnq #-}
+#if MIN_VERSION_GLASGOW_HASKELL(9,8,4,0) || (MIN_VERSION_GLASGOW_HASKELL(9,6,7,0) && !MIN_VERSION_GLASGOW_HASKELL(9,8,0,0))
+convertUnq :: Word64 -> G2.Unique
+convertUnq = id
+#else
+convertUnq :: Int -> G2.Unique
+convertUnq = fromIntegral
+#endif
 
 mkSpan :: SrcSpan -> Maybe G2.Span
 #if MIN_VERSION_GLASGOW_HASKELL(9,0,2,0)
@@ -585,13 +566,7 @@ mkLit (LitChar chr) = G2.LitChar chr
 mkLit (LitString bstr) = G2.LitString (C.unpack bstr)
 #endif
 
-#if __GLASGOW_HASKELL__ < 806
-mkLit (MachInt i) = G2.LitInt (fromInteger i)
-mkLit (MachInt64 i) = G2.LitInt (fromInteger i)
-mkLit (MachWord i) = G2.LitInt (fromInteger i)
-mkLit (MachWord64 i) = G2.LitInt (fromInteger i)
-mkLit (LitInteger i _) = G2.LitInteger (fromInteger i)
-#elif __GLASGOW_HASKELL__ <= 810
+#if __GLASGOW_HASKELL__ <= 810
 mkLit (LitNumber LitNumInteger i _) = G2.LitInteger (fromInteger i)
 mkLit (LitNumber LitNumNatural i _) = G2.LitInteger (fromInteger i)
 mkLit (LitNumber LitNumInt i _) = G2.LitInt (fromInteger i)
@@ -606,187 +581,240 @@ mkLit (LitNumber LitNumInt64 i) = G2.LitInt (fromInteger i)
 mkLit (LitNumber LitNumWord i) = G2.LitInt (fromInteger i)
 mkLit (LitNumber LitNumWord64 i) = G2.LitInt (fromInteger i)
 #else
+mkLit (LitNumber LitNumBigNat i) = G2.LitInt (fromInteger i)
 mkLit (LitNumber LitNumInt i) = G2.LitInt (fromInteger i)
+mkLit (LitNumber LitNumInt8 i) = G2.LitInt (fromInteger i)
+mkLit (LitNumber LitNumInt16 i) = G2.LitInt (fromInteger i)
+mkLit (LitNumber LitNumInt32 i) = G2.LitInt (fromInteger i)
 mkLit (LitNumber LitNumInt64 i) = G2.LitInt (fromInteger i)
 mkLit (LitNumber LitNumWord i) = G2.LitInt (fromInteger i)
+mkLit (LitNumber LitNumWord8 i) = G2.LitInt (fromInteger i)
+mkLit (LitNumber LitNumWord16 i) = G2.LitInt (fromInteger i)
+mkLit (LitNumber LitNumWord32 i) = G2.LitInt (fromInteger i)
 mkLit (LitNumber LitNumWord64 i) = G2.LitInt (fromInteger i)
 #endif
 
 #if __GLASGOW_HASKELL__ < 808
-mkLit (MachFloat rat) = G2.LitFloat rat
-mkLit (MachDouble rat) = G2.LitDouble rat
+mkLit (MachFloat rat) = G2.LitFloat (fromRational rat)
+mkLit (MachDouble rat) = G2.LitDouble (fromRational rat)
 #else
-mkLit (LitFloat rat) = G2.LitFloat rat
-mkLit (LitDouble rat) = G2.LitDouble rat
+mkLit (LitFloat rat) = G2.LitFloat (fromRational rat)
+mkLit (LitDouble rat) = G2.LitDouble (fromRational rat)
 #endif
 mkLit _ = error "mkLit: unhandled Lit"
 -- mkLit (MachNullAddr) = error "mkLit: MachNullAddr"
 -- mkLit (MachLabel _ _ _ ) = error "mkLit: MachLabel"
 
-mkBind :: G2.NameMap -> G2.TypeNameMap -> Maybe ModBreaks -> CoreBind -> [(G2.Id, G2.Expr)]
-mkBind nm tm mb (NonRec var expr) = [(mkId tm var, mkExpr nm tm mb expr)]
-mkBind nm tm mb (Rec ves) = map (\(v, e) -> (mkId tm v, mkExpr nm tm mb e)) ves
+mkBind :: Monad m => Maybe ModBreaks -> CoreBind -> G2.NamesT m [(G2.Id, G2.Expr)]
+mkBind mb (NonRec var expr) = do
+    i <- valId var
+    e <- mkExpr mb expr
+    return [(i, e)]
+mkBind mb (Rec ves) = mapM (\(v, e) -> do i <- valId v
+                                          e' <- mkExpr mb e
+                                          return (i, e')) ves
 
-mkAlts :: G2.NameMap -> G2.TypeNameMap -> Maybe ModBreaks -> [CoreAlt] -> [G2.Alt]
-mkAlts nm tm mb = map (mkAlt nm tm mb)
+mkAlts :: Monad m => Maybe ModBreaks -> [CoreAlt] -> G2.NamesT m [G2.Alt]
+mkAlts mb = mapM (mkAlt mb)
 
-mkAlt :: G2.NameMap -> G2.TypeNameMap -> Maybe ModBreaks -> CoreAlt -> G2.Alt
+mkAlt :: Monad m => Maybe ModBreaks -> CoreAlt -> G2.NamesT m G2.Alt
 #if MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
-mkAlt nm tm mb (Alt acon prms expr) = G2.Alt (mkAltMatch nm tm acon prms) (mkExpr nm tm mb expr)
+mkAlt mb (Alt acon prms expr) = liftM2 G2.Alt (mkAltMatch acon prms) (mkExpr mb expr)
 #else
-mkAlt nm tm mb (acon, prms, expr) = G2.Alt (mkAltMatch nm tm acon prms) (mkExpr nm tm mb expr)
+mkAlt mb (acon, prms, expr) = liftM2 G2.Alt (mkAltMatch acon prms) (mkExpr mb expr)
 #endif
 
-mkAltMatch :: G2.NameMap -> G2.TypeNameMap -> AltCon -> [Var] -> G2.AltMatch
-mkAltMatch nm tm (DataAlt dcon) params = G2.DataAlt (mkData nm tm dcon) (map (mkId tm) params)
-mkAltMatch _ _ (LitAlt lit) _ = G2.LitAlt (mkLit lit)
-mkAltMatch _ _ DEFAULT _ = G2.Default
+mkAltMatch :: Monad m => AltCon -> [Var] -> G2.NamesT m G2.AltMatch
+mkAltMatch (DataAlt dcon) params = liftM2 G2.DataAlt (mkData dcon) (mapM valId params)
+mkAltMatch (LitAlt lit) _ = return $ G2.LitAlt (mkLit lit)
+mkAltMatch DEFAULT _ = return G2.Default
 
-mkType :: G2.TypeNameMap -> Type -> G2.Type
-mkType tm (TyVarTy v) = G2.TyVar $ mkId tm v
-mkType tm (AppTy t1 t2) = G2.TyApp (mkType tm t1) (mkType tm t2)
+mkType :: Monad m => Type -> G2.NamesT m G2.Type
+mkType (TyVarTy v) = liftM G2.TyVar $ typeId v
+mkType (AppTy t1 t2) = liftM2 G2.TyApp (mkType t1) (mkType t2)
 #if __GLASGOW_HASKELL__ < 808
-mkType tm (FunTy t1 t2) = G2.TyFun (mkType tm t1) (mkType tm t2)
+mkType (FunTy t1 t2) = liftM2 G2.TyFun (mkType t1) (mkType t2)
 #elif __GLASGOW_HASKELL__ <= 810
-mkType tm (FunTy _ t1 t2) = G2.TyFun (mkType tm t1) (mkType tm t2)
+mkType (FunTy _ t1 t2) = liftM2 G2.TyFun (mkType t1) (mkType t2)
 #else
-mkType tm (FunTy _ _ t1 t2) = G2.TyFun (mkType tm t1) (mkType tm t2)
+mkType (FunTy _ _ t1 t2) = liftM2 G2.TyFun (mkType t1) (mkType t2)
 #endif
-mkType tm (ForAllTy b ty) = G2.TyForAll (mkTyBinder tm b) (mkType tm ty)
-mkType _ (LitTy _) = G2.TyBottom
--- mkType _ (CastTy _ _) = error "mkType: CastTy"
-mkType _ (CastTy _ _) = G2.TyUnknown
-mkType _ (CoercionTy _) = G2.TyUnknown
--- mkType _ (CoercionTy _) = error "mkType: Coercion"
-mkType tm (TyConApp tc ts)
+mkType (ForAllTy b ty) = liftM2 G2.TyForAll (mkTyBinder b) (mkType ty)
+mkType (LitTy _) = return G2.TyBottom
+-- mkType (CastTy _ _) = error "mkType: CastTy"
+mkType (CastTy _ _) = return G2.TyUnknown
+mkType (CoercionTy _) = return G2.TyUnknown
+-- mkType (CoercionTy _) = error "mkType: Coercion"
+mkType (TyConApp tc ts)
 #if MIN_VERSION_GLASGOW_HASKELL(9,6,0,0)
 #else
     | isFunTyCon tc
     , length ts == 2 =
         case ts of
-            [t1, t2] -> G2.TyFun (mkType tm t1) (mkType tm t2)
+            [t1, t2] -> liftM2 G2.TyFun (mkType t1) (mkType t2)
             _ -> error "mkType: non-arity 2 FunTyCon from GHC"
 #endif
-    | G2.Name "Type" _ _ _ <- mkName $ tyConName tc = G2.TYPE
-    | G2.Name "TYPE" _ _ _ <- mkName $ tyConName tc = G2.TYPE
+    | G2.Name "Type" _ _ _ <- mkName $ tyConName tc = return G2.TYPE
+    | G2.Name "TYPE" _ _ _ <- mkName $ tyConName tc = return G2.TYPE
     | G2.Name "->" _ _ _ <- mkName $ tyConName tc
-    , [_, _, t1, t2] <- ts = G2.TyFun (mkType tm t1) (mkType tm t2)
-    | otherwise = mkG2TyCon (mkTyConName tm tc) (map (mkType tm) ts) (mkType tm $ tyConKind tc) 
+    , [_, _, t1, t2] <- ts = liftM2 G2.TyFun (mkType t1) (mkType t2)
+    | otherwise = liftM3 mkG2TyCon (mkTyConName tc) (mapM mkType ts) (mkType $ tyConKind tc) 
 
-mkTyCon :: G2.NameMap -> G2.TypeNameMap -> TyCon -> ((G2.NameMap, G2.TypeNameMap), G2.Name, Maybe G2.AlgDataTy)
-mkTyCon nm tm t = case dcs of
-                        Just dcs' -> ((nm'', tm''), n, Just dcs')
-                        Nothing -> ((nm'', tm''), n, Nothing)
-  where
-    n@(G2.Name n' m _ _) = flip mkNameLookup tm . tyConName $ t
-    tm' = HM.insert (n', m) n tm
+mkTyCon :: Monad m => TyCon -> G2.NamesT m (G2.Name, Maybe G2.AlgDataTy)
+mkTyCon t = do
+    n@(G2.Name n' m _ _) <- typeNameLookup . tyConName $ t
 
-    nm' = foldr (uncurry HM.insert) nm
-            $ map (\n_@(G2.Name n'_ m_ _ _) -> ((n'_, m_), n_)) 
-            $ map (flip mkNameLookup nm . dataConName) $ visibleDataCons (algTyConRhs t)
+    (nm, tm) <- SM.get
+    let tm' = HM.insert (n', m) n tm
+  
+    bv <- mapM typeId $ tyConTyVars t
 
-    bv = map (mkId tm) $ tyConTyVars t
+    dcs <- if
+        | isFamilyTyCon t -> return Nothing
+        | isAlgTyCon t -> do
+            dc_names <- mapM (valNameLookup . dataConName) $ visibleDataCons (algTyConRhs t)
+            let nm' = foldr (uncurry HM.insert) nm
+                    . map (\n_@(G2.Name n'_ m_ _ _) -> ((n'_, m_), n_)) 
+                    $ dc_names 
 
-    (nm'', tm'', dcs) =
-        case isAlgTyCon t of 
-            True -> case algTyConRhs t of
-                            DataTyCon { data_cons = dc } -> 
-                                ( nm'
-                                , tm'
-                                , Just $ G2.DataTyCon bv $ map (mkData nm' tm) dc
-                                )
-                            NewTyCon { data_con = dc
-                                     , nt_rhs = rhst} -> 
-                                     ( nm'
-                                     , tm'
-                                     , Just $ G2.NewTyCon { G2.bound_ids = bv
-                                                          , G2.data_con = mkData nm' tm dc
-                                                          , G2.rep_type = mkType tm rhst}
-                                     )
-                            AbstractTyCon {} -> error "Unhandled TyCon AbstractTyCon"
-                            -- TupleTyCon {} -> error "Unhandled TyCon TupleTyCon"
-                            TupleTyCon { data_con = dc } ->
-                              ( nm'
-                              , tm'
-                              , Just $ G2.DataTyCon bv $ [mkData nm' tm dc]
-                              )
-                            SumTyCon {} -> error "Unhandled TyCon SumTyCon"
-            False -> case isTypeSynonymTyCon t of
-                    True -> 
-                        let
-                            (tv, st) = fromJust $ synTyConDefn_maybe t
-                            st' = mkType tm st
-                            tv' = map (mkId tm) tv
-                        in
-                        (nm, tm', Just $ G2.TypeSynonym { G2.bound_ids = tv'
-                                                        , G2.synonym_of = st'})
-                    False -> (nm, tm, Nothing)
+            SM.put (nm', tm')
+            case algTyConRhs t of
+                  DataTyCon { data_cons = dc} -> do
+                      dcs <- mapM mkData dc
+                      return . Just $ G2.DataTyCon bv dcs ADTSourceCode False
+                  NewTyCon { data_con = dc
+                            , nt_rhs = rhst} -> do
+                              dc' <- mkData dc
+                              t' <- mkType rhst
+                              return .
+                                Just $ G2.NewTyCon { G2.bound_ids = bv
+                                                    , G2.data_con = dc'
+                                                    , G2.rep_type = t'
+                                                    , G2.adt_source = ADTSourceCode
+                                                    , G2.to_smt = False}
+                  AbstractTyCon {} -> return Nothing
+                  -- TupleTyCon {} -> error "Unhandled TyCon TupleTyCon"
+                  TupleTyCon { data_con = dc } -> do
+                    dc' <- mkData dc
+                    return . Just $ G2.DataTyCon bv [dc'] ADTSourceCode False
+                  SumTyCon {} -> error "Unhandled TyCon SumTyCon"
+        | otherwise ->
+            case isTypeSynonymTyCon t of
+                    True -> do
+                        SM.put (nm, tm')
+                        let (tv, st) = fromJust $ synTyConDefn_maybe t
+                        st' <- mkType st
+                        tv' <- mapM typeId tv
+                        return . Just $ G2.TypeSynonym { G2.bound_ids = tv'
+                                                       , G2.synonym_of = st'
+                                                       , G2.adt_source = ADTSourceCode }
+                    False -> return Nothing
 
-mkTyConName :: G2.TypeNameMap -> TyCon -> G2.Name
-mkTyConName tm tc =
-    let
-        n@(G2.Name n' m _ l) = mkName $ tyConName tc
-    in
-    case HM.lookup (n', m) tm of
-    Just (G2.Name n'' m' i _) -> G2.Name n'' m' i l
-    Nothing -> n
+    case dcs of
+        Just dcs' -> return (n, Just dcs')
+        Nothing -> return (n, Nothing)
 
-mkData :: G2.NameMap -> G2.TypeNameMap -> DataCon -> G2.DataCon
-mkData nm tm datacon = G2.DataCon name ty
-  where
-    name = mkDataName nm datacon
-    ty = (mkType tm . dataConRepType) datacon
+mkTyConName :: Monad m => TyCon -> G2.NamesT m G2.Name
+mkTyConName tc = typeNameLookup (tyConName tc)
 
-mkDataName :: G2.NameMap -> DataCon -> G2.Name
-mkDataName nm datacon = (flip mkNameLookup nm . dataConName) datacon
+mkData :: Monad m => DataCon -> G2.NamesT m G2.DataCon
+mkData datacon = do
+    name <- mkDataName datacon
+    ty <- (mkType . dataConRepType) datacon
+    u <- mapM typeId $ dataConUnivTyVars datacon
+    e <- mapM typeId $ dataConExTyCoVars datacon
 
-mkTyBinder :: G2.TypeNameMap -> TyVarBinder -> G2.Id
+    return $ G2.DataCon name ty u e 
+
+mkDataName :: Monad m => DataCon -> G2.NamesT m G2.Name
+mkDataName datacon = valNameLookup . dataConName $ datacon
+
+mkTyBinder :: Monad m => TyVarBinder -> G2.NamesT m G2.Id
 #if __GLASGOW_HASKELL__ < 808
-mkTyBinder tm (TvBndr v _) = mkId tm v
+mkTyBinder (TvBndr v _) = typeId v
 #else
-mkTyBinder tm (Bndr v _) = mkId tm v
+mkTyBinder (Bndr v _) = typeId v
 #endif
 
-mkCoercion :: G2.TypeNameMap -> Coercion -> G2.Coercion
-mkCoercion tm c =
-    let
-        k = fmap (mkType tm) $ coercionKind c
-    in
-    (pFst k) G2.:~ (pSnd k)
+mkCoercion :: Monad m => Coercion -> G2.NamesT m G2.Coercion
+mkCoercion c = do
+    let (Pair t1 t2) = coercionKind c
+    t1' <- mkType t1
+    t2' <- mkType t2
+    return $ t1' G2.:~ t2'
 
-mkClass :: G2.NameMap -> G2.TypeNameMap -> ClsInst -> (G2.Name, G2.Id, [G2.Id], [(G2.Type, G2.Id)])
-mkClass nm tm (ClsInst { is_cls = c, is_dfun = dfun }) =
-    ( flip mkNameLookup tm . className $ c
-    , mkId tm dfun
-    , map (mkId tm) $ classTyVars c
-    , zip (map (mkType tm) $ classSCTheta c) (map (\i -> mkIdLookup i nm tm) $ classAllSelIds c) )
+mkClass :: Monad m => ClsInst -> G2.NamesT m (G2.Name, G2.Id, [G2.Id], [(G2.Type, G2.Id)])
+mkClass (ClsInst { is_cls = c, is_dfun = dfun }) = do
+    class_name <-  typeNameLookup . className $ c
+    i <- valId dfun
+    tyvars <- mapM typeId $ classTyVars c
+
+    sctheta <- mapM mkType $ classSCTheta c
+    sel_ids <- mapM mkIdLookup $ classAllSelIds c
+    let sctheta_selids = zip sctheta sel_ids
+    return ( class_name
+           , i
+           , tyvars
+           , sctheta_selids)
+
+mkFamilyAxioms :: Monad m => FamInst -> G2.NamesT m (G2.Name, G2.Axiom)
+mkFamilyAxioms fam_inst = do
+    fam_name <- typeNameLookup $ fi_fam fam_inst
+    lhs_ts <- mapM mkType $ fi_tys fam_inst
+    rhs_t <- mkType $ fi_rhs fam_inst
+    return (fam_name, G2.Axiom { G2.lhs_types = lhs_ts, G2.rhs_type = rhs_t })
+
+mkFamilyAxiomsTyCons :: TyCon -> G2.NamesM [(G2.Name, G2.Axiom)]
+mkFamilyAxiomsTyCons t
+    | Just (ClosedSynFamilyTyCon (Just axioms)) <- famTyConFlav_maybe t = do
+        n@(G2.Name n' m _ _) <- typeNameLookup . tyConName $ t
+
+        (nm, tm) <- SM.get
+        let tm' = HM.insert (n', m) n tm
+        SM.put (nm, tm')
+
+        axs <- mapM mkAxiom . fromBranches $ co_ax_branches axioms
+
+        return $ map (n,) axs
+    | otherwise = return []
+    where
+    mkAxiom (CoAxBranch { cab_lhs = lhs, cab_rhs = rhs }) = do
+        lhs_ts <- mapM mkType lhs
+        rhs_t <- mkType rhs
+        return $ G2.Axiom { G2.lhs_types = lhs_ts, G2.rhs_type = rhs_t }
 
 
-mkRewriteRule :: G2.NameMap -> G2.TypeNameMap -> Maybe ModBreaks -> CoreRule -> Maybe G2.RewriteRule
-mkRewriteRule nm tm breaks (Rule { ru_name = n
-                                 , ru_origin = mdl
-                                 , ru_fn = fn
-                                 , ru_rough = rough
-                                 , ru_bndrs = bndrs
-                                 , ru_args = args
-                                 , ru_rhs = rhs }) =
-    let
-        r = G2.RewriteRule { G2.ru_name = T.pack $ unpackFS n
+mkRewriteRule :: Maybe ModBreaks -> CoreRule -> G2.NamesM (Maybe G2.RewriteRule)
+mkRewriteRule breaks (Rule { ru_name = n
+                           , ru_origin = mdl
+                           , ru_fn = fn
+                           , ru_rough = rough
+                           , ru_bndrs = bndrs
+                           , ru_args = args
+                           , ru_rhs = rhs }) = do
+    head_name <- valNameLookup fn
+    rough' <- mapM (maybe (return Nothing) (\nm -> return . Just =<< valNameLookup nm)) rough
+    bndrs' <- mapM valId bndrs
+    args' <- mapM (mkExpr breaks) args
+    rhs' <- mkExpr breaks rhs
+    let r = G2.RewriteRule { G2.ru_name = T.pack $ unpackFS n
                            , G2.ru_module = T.pack . moduleNameString $ moduleName mdl
-                           , G2.ru_head = mkNameLookup fn nm
-                           , G2.ru_rough = map (fmap (flip mkNameLookup nm)) rough
-                           , G2.ru_bndrs = map (mkId tm) bndrs
-                           , G2.ru_args = map (mkExpr nm tm breaks) args
-                           , G2.ru_rhs = mkExpr nm tm breaks rhs }
-    in
-    Just r
-mkRewriteRule _ _ _ _ = Nothing
+                           , G2.ru_head = head_name
+                           , G2.ru_rough = rough'
+                           , G2.ru_bndrs = bndrs'
+                           , G2.ru_args = args'
+                           , G2.ru_rhs = rhs' }
+    return $ Just r
+mkRewriteRule _ _ = return Nothing
 
 exportedNames :: ModDetails -> [G2.ExportedName]
 exportedNames = concatMap availInfoNames . md_exports
 
 availInfoNames :: AvailInfo -> [G2.ExportedName]
-#if MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
+#if MIN_VERSION_GLASGOW_HASKELL(9,8,0,0)
+availInfoNames (Avail n) = [mkName n]
+availInfoNames (AvailTC n ns) = mkName n:map mkName ns
+#elif MIN_VERSION_GLASGOW_HASKELL(9,2,0,0)
 availInfoNames (Avail n) = [greNameToName n]
 availInfoNames (AvailTC n ns) = mkName n:map greNameToName ns
 
@@ -908,8 +936,9 @@ mergeFileExtractedG2s ((nm1, tnm1, ex1) : (nm2, tnm2, ex2) : exs) =
     mergeFileExtractedG2s $ (nm', tnm', ex') : exs
 
 -- Look for the directory that contains the first instance of a *.cabal file
-guessProj :: FilePath -> IO FilePath
-guessProj tgt = do
+guessProj :: Maybe [FilePath] -> FilePath -> IO [FilePath]
+guessProj (Just fp) _ = return fp
+guessProj Nothing tgt = do
   absTgt <- makeAbsolute tgt
   let splits = splitOn "/" absTgt
   potentialDirs <- filterM (dirContainsCabal)
@@ -918,10 +947,10 @@ guessProj tgt = do
                     $ inits splits
 
   case potentialDirs of
-    (d : _) -> return d
+    (d : _) -> return [d]
     -- Unable to find a .cabal file at all, so we take the first one
     -- with the file loped off.
-    [] -> return $ takeDirectory absTgt
+    [] -> return $ [takeDirectory absTgt]
 
 dirContainsCabal :: FilePath -> IO Bool
 dirContainsCabal "" = return False
@@ -935,6 +964,26 @@ dirContainsCabal dir = do
 
 findCabal :: FilePath -> IO (Maybe FilePath)
 findCabal fp = do
-  dir <- guessProj fp
-  files <- listDirectory dir
-  return $ find (\f -> ".cabal" `isSuffixOf` f) files
+  dir <- guessProj Nothing fp
+  files <- mapM listDirectory dir
+  return $ find (\f -> ".cabal" `isSuffixOf` f) (concat files)
+
+-------------------------------------------------------------------------------
+-- Unsafe construction
+-------------------------------------------------------------------------------
+
+mkUnsafe :: G2.NamesM a -> a
+mkUnsafe nms = SM.evalState nms (HM.empty, HM.empty)
+
+-- | Makes an Id, not respecting uniques
+mkIdUnsafe :: Id -> G2.Id
+mkIdUnsafe vid = 
+    mkUnsafe (liftM2 G2.Id (return . mkName . varName $ vid) (mkType . varType $ vid))
+
+-- | Makes a TyCon, not respecting uniques
+mkTyConNameUnsafe :: TyCon -> G2.Name
+mkTyConNameUnsafe tc = mkUnsafe (mkTyConName tc)
+
+-- | Makes a Data, not respecting uniques
+mkDataUnsafe :: DataCon -> G2.DataCon
+mkDataUnsafe dc = mkUnsafe (mkData dc)

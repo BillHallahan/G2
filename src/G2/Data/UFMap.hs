@@ -38,7 +38,7 @@ import qualified G2.Data.UnionFind as UF
 import Control.Exception
 import qualified Control.Monad as Mon
 
-import Data.Data (Data (..), Typeable)
+import Data.Data (Data (..))
 import Data.Hashable
 import qualified Data.HashMap.Lazy as M
 import qualified Data.HashSet as S
@@ -63,7 +63,7 @@ import Test.Tasty.QuickCheck
 -- for either is inserted, the other will also then point to that value.
 data UFMap k v = UFMap { joined :: UF.UnionFind k
                        , store :: M.HashMap k v }
-                       deriving (Typeable, Data, Generic)
+                       deriving (Data, Generic)
 
 instance (Eq k, Hashable k, Hashable v) => Hashable (UFMap k v)
 
@@ -82,7 +82,7 @@ toList uf =
         c_uf_l = concat uf_l
         not_acc = P.map (:[]) $ keys uf L.\\ c_uf_l
     in
-    P.map (\l -> (l, lookup (head l) uf)) $ uf_l ++ not_acc
+    P.map (\l -> (l, listToMaybe l >>= \h -> lookup h uf)) $ uf_l ++ not_acc
 
 toSet :: (Eq k, Eq v, Hashable k, Hashable v) => UFMap k v -> S.HashSet (S.HashSet k, Maybe v)
 toSet = S.fromList . P.map (\(ks, v) -> (S.fromList ks, v)) . toList
@@ -255,7 +255,7 @@ elems :: UFMap k v -> [v]
 elems = M.elems . store
 
 member :: (Eq k, Hashable k) => k -> UFMap k v -> Bool
-member k = M.member k . store
+member k = isJust . lookup k
 
 instance (Eq k, Eq v, Hashable k, Hashable v) => Eq (UFMap k v) where
     x == y = toSet x == toSet y

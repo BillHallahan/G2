@@ -131,7 +131,6 @@ import Language.Haskell.Liquid.Types (GhcInfo)
 
 import Language.Haskell.Liquid.Constraint.Types
 import Language.Fixpoint.Types.Constraints
-
 import Data.Monoid ((<>))
 
 -- LiquidHaskell renamed these types.
@@ -225,6 +224,7 @@ data AbstractedInfo = AbstractedInfo { init_call :: Abstracted
                                      , ai_all_calls :: [L.FuncCall]
 
                                      , ai_higher_order_calls :: [L.FuncCall] }
+                                     deriving (Eq, Show, Read)
 
 mapAbstractedFCs :: (L.FuncCall -> L.FuncCall) ->  Abstracted -> Abstracted
 mapAbstractedFCs f (Abstracted { abstract = a
@@ -288,6 +288,34 @@ instance L.Named AbstractedInfo where
                                   , ai_all_calls = L.renames hm (ai_all_calls a)
                                   , ai_higher_order_calls = L.renames hm (ai_higher_order_calls a) }
 
+instance L.ASTContainer AbstractedInfo L.Expr where
+    containedASTs ai = L.containedASTs (init_call ai)
+                    <> L.containedASTs (abs_violated ai)
+                    <> L.containedASTs (abs_calls ai)
+                    <> L.containedASTs (ai_all_calls ai)
+                    <> L.containedASTs (ai_higher_order_calls ai)
+    modifyContainedASTs f ai =
+        ai { init_call = L.modifyContainedASTs f (init_call ai)
+           , abs_violated = L.modifyContainedASTs f (abs_violated ai)
+           , abs_calls = L.modifyContainedASTs f (abs_calls ai)
+           , ai_all_calls = L.modifyContainedASTs f (ai_all_calls ai)
+           , ai_higher_order_calls = L.modifyContainedASTs f (ai_higher_order_calls ai)
+           }
+
+instance L.ASTContainer AbstractedInfo L.Type where
+    containedASTs ai = L.containedASTs (init_call ai)
+                    <> L.containedASTs (abs_violated ai)
+                    <> L.containedASTs (abs_calls ai)
+                    <> L.containedASTs (ai_all_calls ai)
+                    <> L.containedASTs (ai_higher_order_calls ai)
+    modifyContainedASTs f ai =
+        ai { init_call = L.modifyContainedASTs f (init_call ai)
+           , abs_violated = L.modifyContainedASTs f (abs_violated ai)
+           , abs_calls = L.modifyContainedASTs f (abs_calls ai)
+           , ai_all_calls = L.modifyContainedASTs f (ai_all_calls ai)
+           , ai_higher_order_calls = L.modifyContainedASTs f (ai_higher_order_calls ai)
+           }
+
 -- | See G2.Liquid.TyVarBags
 type TyVarBags = M.Map L.Name [L.Id]
 type InstFuncs = M.Map L.Name L.Id
@@ -318,6 +346,50 @@ data LHState = LHState { state :: L.State [L.FuncCall]
                        , tyvar_bags :: TyVarBags
                        , inst_funcs :: InstFuncs
                        } deriving (Eq, Show, Read)
+
+instance L.ASTContainer LHState L.Expr where
+    containedASTs s = L.containedASTs (state s)
+                     ++ L.containedASTs (measures s)
+                     ++ L.containedASTs (lh_tcs s)
+                     ++ L.containedASTs (assumptions s)
+                     ++ L.containedASTs (posts s)
+                     ++ L.containedASTs (annots s)
+                     ++ L.containedASTs (tyvar_bags s)
+                     ++ L.containedASTs (inst_funcs s)
+
+    modifyContainedASTs f s = LHState { state = L.modifyContainedASTs f (state s)
+                                      , measures = L.modifyContainedASTs f (measures s)
+                                      , lh_known_values = lh_known_values s
+                                      , lh_tcs = L.modifyContainedASTs f (lh_tcs s)
+                                      , tcvalues = tcvalues s
+                                      , assumptions = L.modifyContainedASTs f (assumptions s)
+                                      , posts = L.modifyContainedASTs f (posts s)
+                                      , annots = L.modifyContainedASTs f (annots s)
+                                      , tyvar_bags = L.modifyContainedASTs f (tyvar_bags s)
+                                      , inst_funcs = L.modifyContainedASTs f (inst_funcs s)
+                                      }
+
+instance L.ASTContainer LHState L.Type where
+    containedASTs s = L.containedASTs (state s)
+                     ++ L.containedASTs (measures s)
+                     ++ L.containedASTs (lh_tcs s)
+                     ++ L.containedASTs (assumptions s)
+                     ++ L.containedASTs (posts s)
+                     ++ L.containedASTs (annots s)
+                     ++ L.containedASTs (tyvar_bags s)
+                     ++ L.containedASTs (inst_funcs s)
+
+    modifyContainedASTs f s = LHState { state = L.modifyContainedASTs f (state s)
+                                      , measures = L.modifyContainedASTs f (measures s)
+                                      , lh_known_values = lh_known_values s
+                                      , lh_tcs = L.modifyContainedASTs f (lh_tcs s)
+                                      , tcvalues = tcvalues s
+                                      , assumptions = L.modifyContainedASTs f (assumptions s)
+                                      , posts = L.modifyContainedASTs f (posts s)
+                                      , annots = L.modifyContainedASTs f (annots s)
+                                      , tyvar_bags = L.modifyContainedASTs f (tyvar_bags s)
+                                      , inst_funcs = L.modifyContainedASTs f (inst_funcs s)
+                                      }
 
 consLHState :: L.State [L.FuncCall] -> Measures -> KV.KnownValues -> L.TypeClasses -> TCValues -> LHState
 consLHState s meas kv tc tcv =
@@ -389,6 +461,8 @@ instance ExprEnvM (LHState, L.Bindings) LHStateM where
 instance ExState (LHState, L.Bindings) LHStateM where
     typeEnv = readRecord $ type_env . fst
     putTypeEnv = rep_type_envM
+
+    tyVarEnv = readRecord $ L.tyvar_env . state . fst
 
     knownValues = readRecord $ known_values . fst
     putKnownValues = rep_known_valuesM

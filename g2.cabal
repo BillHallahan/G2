@@ -2,7 +2,7 @@
 -- see http://haskell.org/cabal/users-guide/
 
 name:                g2
-version:             0.1.0.2
+version:             0.2.0.0
 synopsis:            Haskell symbolic execution engine.
 description:         A Haskell symbolic execution engine.
                      
@@ -10,7 +10,7 @@ description:         A Haskell symbolic execution engine.
 License:             BSD3
 License-file:        LICENSE
 author:              William Hallahan, Anton Xue
-maintainer:          william.hallahan@yale.edu
+maintainer:          whallahan@binghamton.edu
 -- copyright:           
 category:            Formal Methods, Symbolic Computation
 build-type:          Simple
@@ -47,33 +47,49 @@ library
                        , G2.Equiv.Types
                        , G2.Equiv.Generalize
                        , G2.Equiv.Summary
+                       , G2.Equiv.Uninterpreted
 
                        , G2.Execution
+                       , G2.Execution.DataConPCMap
+                       , G2.Execution.FuncConstraints
+                       , G2.Execution.InstTypes
+                       , G2.Execution.HPC
                        , G2.Execution.Interface
+                       , G2.Execution.LiteralTable
                        , G2.Execution.Memory
+                       , G2.Execution.MutVar
                        , G2.Execution.NewPC
                        , G2.Execution.NormalForms
                        , G2.Execution.PrimitiveEval
                        , G2.Execution.Reducer
                        , G2.Execution.Rules
                        , G2.Execution.RuleTypes
+                       , G2.Execution.SymToCase
+                       , G2.Execution.ExecSkip
+                       , G2.Execution.Internals.ExecSkip
+                       , G2.Execution.Internals.NrpcPaths
+                       , G2.Execution.Internals.Reducer
 
+                       , G2.Initialization.AddDCPC
+                       , G2.Initialization.FpToRational
                        , G2.Initialization.Interface
-                       , G2.Initialization.DeepSeqWalks
                        , G2.Initialization.ElimTicks
                        , G2.Initialization.ElimTypeSynonyms
+                       , G2.Initialization.Handles
                        , G2.Initialization.InitVarLocs
                        , G2.Initialization.KnownValues
                        , G2.Initialization.MkCurrExpr
+                       , G2.Initialization.TrivializeDCs
                        , G2.Initialization.Types
 
                        , G2.Interface
+                       , G2.Interface.ExecRes
                        , G2.Interface.Interface
-                       , G2.Interface.OutputTypes
 
                        , G2.Language
                        , G2.Language.AlgDataTy
                        , G2.Language.Approximation
+                       , G2.Language.Arbitrary
                        , G2.Language.ArbValueGen
                        , G2.Language.AST
                        , G2.Language.CallGraph
@@ -81,6 +97,9 @@ library
                        , G2.Language.CreateFuncs
                        , G2.Language.Expr
                        , G2.Language.ExprEnv
+                       , G2.Language.Families
+                       , G2.Language.FuncConstraints 
+                       , G2.Language.HPC
                        , G2.Language.Ids
                        , G2.Language.KnownValues
                        , G2.Language.Located
@@ -95,9 +114,12 @@ library
                        , G2.Language.Monad.TypeClasses
                        , G2.Language.Monad.TypeEnv
                        , G2.Language.Monad.Typing
+                       , G2.Language.MutVarEnv
                        , G2.Language.Naming
+                       , G2.Language.NonRedPathConds
                        , G2.Language.PathConds
                        , G2.Language.Primitives
+                       , G2.Language.ReachesSym
                        , G2.Language.Simplification
                        , G2.Language.Stack
                        , G2.Language.Support
@@ -107,8 +129,13 @@ library
                        , G2.Language.TypeClasses.TypeClasses
                        , G2.Language.TypeEnv
                        , G2.Language.Typing
+                       , G2.Language.TyVarEnv
+                       , G2.Language.PolyArgMap
 
                        , G2.Lib.Printers
+                       
+                       , G2.Plugin.Prim
+                       , G2.Plugin.Unsafe
 
                        , G2.Nebula
 
@@ -120,6 +147,10 @@ library
 
                        , G2.Postprocessing.NameSwitcher
 
+                       , G2.SMTSynth.Integrate
+                       , G2.SMTSynth.Synthesizer
+                       , G2.SMTSynth.Verify
+
                        , G2.Solver
                        , G2.Solver.ADTNumericalSolver
                        , G2.Solver.Converters
@@ -127,6 +158,7 @@ library
                        , G2.Solver.Language
                        , G2.Solver.Maximize
                        , G2.Solver.ParseSMT
+                       , G2.Solver.SeqSolver
                        , G2.Solver.Simplifier
                        , G2.Solver.SMT2
                        , G2.Solver.Solver
@@ -142,11 +174,22 @@ library
                        , G2.Translation.Cabal.Cabal
                        , G2.Translation.GHC
                        , G2.Translation.Haskell
-                       , G2.Translation.HaskellCheck
                        , G2.Translation.InjectSpecials
                        , G2.Translation.Interface
                        , G2.Translation.PrimInject
                        , G2.Translation.TransTypes
+                       , G2.Translation.ValidateState
+
+                       , G2.Verify.Config
+                       , G2.Verify.InitRewrite
+                       , G2.Verify.Interface
+                       , G2.Verify.Reducer
+                       , G2.Verify.StaticArgTrans
+
+                       , GHC.Prim2
+
+  if impl(ghc > 9.4)
+      exposed-modules:   G2.Plugin
 
   if flag(support-lh) && impl(ghc < 9.2)
       exposed-modules: 
@@ -190,20 +233,22 @@ library
                          , G2.Liquid.Inference.GeneratedSpecs
                          , G2.Liquid.Inference.QualifGen
 
-  build-depends:         array >= 0.5.1.1 && <= 0.5.5.0 
-                       , Cabal >= 2.0.1.0 && < 3.11
-                       , base >= 4.8 && < 4.19
+  build-depends:         array >= 0.5.1.1 && <= 0.5.8.0 
+                       , Cabal >= 2.0.1.0 && < 3.13
+                       , base >= 4.8 && < 4.22
                        , bimap == 0.3.3
-                       , bytestring >= 0.10.8.0 && < 0.11.5
+                       , bytestring >= 0.10.8.0 && < 0.13
                        , clock >= 0.8 && < 0.9
-                       , concurrent-extra >= 0.7
-                       , containers >= 0.5 && < 0.7
-                       , directory >= 1.3.0.2 && <= 1.3.8.1
-                       , extra >= 1.6.14 && < 1.7.13
-                       , filepath >= 1.4 && <= 1.5
+                       , concurrent-extra >= 0.7 && < 0.8
+                       , containers >= 0.5 && < 0.8
+                       , deepseq >= 1.4 && < 1.6
+                       , directory >= 1.3.0.2 && <= 1.4
+                       , extra >= 1.6.14 && < 1.9
+                       , filepath >= 1.4 && < 1.6
                        , ghc-paths >= 0.1 && < 0.2
-                       , ghc (>= 8.2.2 && < 8.4) || (>= 8.6 && < 8.7) || (>= 8.10 && < 9.7)
-                       , hashable >= 1.2.6.0 && <= 1.4.2.0
+                       , ghc >= 8.10 && < 9.13
+                       , ghc-boot >= 8.10 && < 9.13
+                       , hashable >= 1.3.4.0 && <= 1.5.0.0
                        , HTTP >= 4000.3.0 && < 4001.0
                        , language-sygus >= 0.1.1.3 && < 0.2
                        , MissingH >= 1.4.0.0 && < 1.7
@@ -218,30 +263,39 @@ library
                        , optparse-applicative >=0.15.0.0 && < 0.18.0.0
                        , split >= 0.2.3 && < 0.2.4
                        , tasty-quickcheck >= 0.10.1.1 && < 0.11
-                       , template-haskell >= 2.12.0.0 && <= 2.20.0.0
+                       , template-haskell >= 2.12.0.0 && <= 2.23.0.0
                        , temporary-rc >= 1.2 && < 1.3
-                       , text >= 1.2.3.1 && <= 2.1
-                       , text-builder >= 0.6.6.1
-                       , time >= 1.6 && <= 1.13
+                       , text >= 1.2.3.1 && <= 2.2
+                       , text-builder >= 0.6.6.1 && < 0.7
+                       , time >= 1.6 && <= 1.14
                        , unordered-containers >= 0.2.10.0 && < 0.3
+                       
+                        -- remove this eventually
+                       , deferred-folds <= 0.9.18.7
   
   if flag(support-lh) && impl(ghc < 9.2)
     build-depends:       liquidhaskell >= 0.8.10.2 && <= 0.9.0.2.1
                        , liquid-fixpoint >= 0.8.10.2 && < 0.10
                        , Diff == 0.3.4
+                       , language-sygus >= 0.1.1.3 && < 0.2
 
   if flag(support-lh) && impl(ghc < 9)
     build-depends:       liquidhaskell == 0.8.10.2
                        , liquid-fixpoint == 0.8.10.2
 
+  if impl(ghc < 9)
+    build-depends:        transformers == 0.5.6.2
+                       ,  exceptions == 0.10.4
+
   default-language:    Haskell2010
   ghc-options:         -Wall
+                       -- -O2
                        -- -O1
                        -fno-ignore-asserts
                        -- -ddump-rule-rewrites
                        -- -ddump-splices
                        -- -fexternal-interpreter
-  ghc-prof-options:    -fprof-auto
+  -- ghc-prof-options:    -fprof-auto
   other-extensions:    CPP
   if flag(support-lh) && impl(ghc < 9)
     cpp-options: -DSUPPORT_LH
@@ -254,14 +308,14 @@ executable G2
   build-depends:         g2
                        , base >= 4.8 && < 5
                        , containers
-                       , filepath >= 1.4 && <= 1.5
+                       , filepath
                        , ghc
                        , text
                        , unordered-containers >= 0.2 && < 0.3
   default-language:    Haskell2010
   ghc-options:         -threaded -Wall
                        -- -fexternal-interpreter -opti+RTS -opti-p
-  ghc-prof-options:    -fprof-auto "-with-rtsopts=-p"
+  -- ghc-prof-options:    -fprof-auto "-with-rtsopts=-p"
   hs-source-dirs:      exe
   main-is:             Main.hs
 
@@ -275,7 +329,7 @@ executable G2LH
   build-depends:         g2
                        , base >= 4.8 && < 5
                        , containers
-                       , filepath >= 1.4 && <= 1.5
+                       , filepath
                        , ghc
                        , text
                        , unordered-containers >= 0.2 && < 0.3
@@ -283,7 +337,7 @@ executable G2LH
   ghc-options:         -threaded -Wall
                        -- -fprof-auto "-with-rtsopts=-p"
                        -- -fexternal-interpreter -opti+RTS -opti-p
-  ghc-prof-options:    -fprof-auto "-with-rtsopts=-p"
+  -- ghc-prof-options:    -fprof-auto "-with-rtsopts=-p"
   hs-source-dirs:      lh
   main-is:             Main.hs
 
@@ -305,7 +359,7 @@ executable Inference
   default-language:    Haskell2010
   ghc-options:         -threaded -Wall
                        -- -O1
-  ghc-prof-options:    -fprof-auto "-with-rtsopts=-p"
+  -- ghc-prof-options:    -fprof-auto "-with-rtsopts=-p"
   hs-source-dirs:      inference
   main-is:             Main.hs
 
@@ -314,14 +368,15 @@ executable Nebula
   -- other-extensions:
   build-depends:         g2
                        , base >= 4.8 && < 5
+                       , clock
                        , containers
-                       , filepath >= 1.4 && <= 1.5
+                       , filepath
                        , ghc
                        , text
                        , unordered-containers >= 0.2 && < 0.3
   default-language:    Haskell2010
   ghc-options:         -threaded -Wall
-  ghc-prof-options:    -fprof-auto "-with-rtsopts=-p"
+  -- ghc-prof-options:    -fprof-auto "-with-rtsopts=-p"
   hs-source-dirs:      nebula
   main-is:             Main.hs
 
@@ -334,9 +389,10 @@ test-suite test
                        , ghc-paths
                        , ghc
                        , hashable
+                       , optparse-applicative
                        , tagged
-                       , tasty >= 1.0 && < 2.0
-                       , tasty-hunit >= 0.10 && < 0.10.0.3
+                       , tasty >= 1.0 && < 1.5.4
+                       , tasty-hunit >= 0.10 && < 0.11
                        , tasty-quickcheck
                        , text
                        , time
@@ -346,13 +402,16 @@ test-suite test
   main-is:             Test.hs
   other-modules:         CaseTest
                        , DefuncTest
+                       , ExecSkip
                        , Expr
+                       , FuzzExecution
                        , GetNthTest
                        , HigherOrderMathTest
                        , InputOutputTest
                        , PeanoTest
                        , Reqs
                        , Simplifications
+                       , Solver
                        , TestUtils
                        , Typing
                        , UFMapTests
@@ -360,8 +419,80 @@ test-suite test
                        , RewriteVerify.RewriteVerifyTest
   ghc-options:         -Wall
                        -threaded
-  ghc-prof-options:    -fprof-auto "-with-rtsopts=-p"
+  -- ghc-prof-options:    -fprof-auto "-with-rtsopts=-p"
   type:                exitcode-stdio-1.0
+
+executable Verify
+  -- other-modules:   
+  -- other-extensions:
+  build-depends:         g2
+                       , base >= 4.8 && < 5
+                       , containers
+                       , filepath
+                       , text
+                       , unordered-containers >= 0.2 && < 0.3
+  default-language:    Haskell2010
+  ghc-options:         -threaded -Wall
+                       -- -fexternal-interpreter
+                       -- -opti+RTS -opti-p
+  -- ghc-prof-options:    -fprof-auto "-with-rtsopts=-p"
+  hs-source-dirs:      verify
+  main-is:             Main.hs
+
+executable Verify-QuickCheck
+  other-modules:         ZenoBadProp
+                       , ZenoWithDelete
+                       , ZenoWithDrop
+                       , ZenoWithElem
+                       , ZenoWithFilter
+                       , ZenoWithHeight
+                       , ZenoWithIns
+                       , ZenoWithLen
+                       , ZenoWithMap
+                       , ZenoWithMirror
+                       , ZenoWithRev
+                       , ZenoWithTake
+                       , ZenoWithTakeWhile
+                       , ZenoWithZip
+                       , Definitions
+                       , Nat
+                       , ZenoBadPropQC
+                       , ZenoWithDeleteQC
+                       , ZenoWithDropQC
+                       , ZenoWithElemQC
+                       , ZenoWithFilterQC
+                       , ZenoWithHeightQC
+                       , ZenoWithInsQC
+                       , ZenoWithLenQC
+                       , ZenoWithMapQC
+                       , ZenoWithMirrorQC
+                       , ZenoWithRevQC
+                       , ZenoWithTakeQC
+                       , ZenoWithTakeWhileQC
+                       , ZenoWithZipQC
+                       , DefinitionsQC
+                       , NatQC
+                       , SmallCheck
+                       , QuickCheck
+  -- other-extensions:
+  build-depends:         base >= 4.8 && < 5
+                       , containers
+                       , filepath
+                       , smallcheck
+                       , tasty
+                       , tasty-quickcheck
+                       , tasty-smallcheck
+                       , tasty-hunit >= 0.10 && < 0.11
+                       , QuickCheck >= 2.12
+                       , text
+                       , unordered-containers >= 0.2 && < 0.3
+  default-language:    Haskell2010
+  ghc-options:         -threaded -Wall
+                       -- -fexternal-interpreter -opti+RTS -opti-p
+  -- ghc-prof-options:    -fprof-auto "-with-rtsopts=-p"
+  hs-source-dirs:      verify, verify/tests, verify/tests_qc
+  main-is:             Prop.hs
+  cpp-options:         -DV_QUICKCHECK
 
 test-suite test-lh
   if flag(support-lh) && impl(ghc < 9.2)
@@ -379,7 +510,7 @@ test-suite test-lh
                        , liquidhaskell
                        , tagged
                        , tasty >= 1.0 && < 2.0
-                       , tasty-hunit >= 0.10 && < 0.10.0.3
+                       , tasty-hunit >= 0.10 && < 0.11
                        , tasty-quickcheck
                        , text
                        , time
@@ -394,7 +525,7 @@ test-suite test-lh
                        , UnionPoly
   ghc-options:         -Wall
                        -threaded
-  ghc-prof-options:    -fprof-auto "-with-rtsopts=-p"
+  -- ghc-prof-options:    -fprof-auto "-with-rtsopts=-p"
   type:                exitcode-stdio-1.0
 
 test-suite test-g2q
@@ -402,7 +533,7 @@ test-suite test-g2q
   build-depends:         g2
                        , base >= 4.8 && < 5
                        , tasty >= 1.0 && < 2.0
-                       , tasty-hunit >= 0.10 && < 0.10.0.3
+                       , tasty-hunit >= 0.10 && < 0.11
                        , time
   default-language:    Haskell2010
   ghc-options:         -Wall
@@ -425,19 +556,79 @@ test-suite test-g2q
                        , Simple.SimpleTest1
   ghc-options:         -Wall
                        -threaded
-  ghc-prof-options:    -fprof-auto "-with-rtsopts=-p"
+  -- ghc-prof-options:    -fprof-auto "-with-rtsopts=-p"
   type:                exitcode-stdio-1.0
 
-test-suite test-nebula-plugin
+test-suite test-plugin
+  if impl(ghc > 9.4)
+    buildable:         True
+  else
+    buildable:         False
+
   build-depends:         base >= 4.8 && < 5
                        , process
                        , tasty >= 1.0 && < 2.0
-                       , tasty-hunit >= 0.10 && < 0.10.0.3
+                       , tasty-hunit >= 0.10 && < 0.11
   default-language:    Haskell2010
-  hs-source-dirs:      tests_nebula_plugin
+  hs-source-dirs:      tests_plugin
   main-is:             Main.hs
   -- other-modules:         
   ghc-options:         -Wall
                        -threaded
-  ghc-prof-options:    -fprof-auto "-with-rtsopts=-p"
+  -- ghc-prof-options:    -fprof-auto "-with-rtsopts=-p"
   type:                exitcode-stdio-1.0
+
+test-suite test-seq-gen
+  build-depends:         g2
+                       , base >= 4.8 && < 5
+                       , containers
+                       , directory
+                       , optparse-applicative
+                       , tasty >= 1.0 && < 2.0
+                       , tasty-hunit >= 0.10 && < 0.11
+                       , text
+  default-language:    Haskell2010
+  hs-source-dirs:      tests_seq_gen
+  main-is:             Main.hs
+  -- other-modules:         
+  ghc-options:         -Wall
+                       -threaded
+  -- ghc-prof-options:    -fprof-auto "-with-rtsopts=-p"
+  type:                exitcode-stdio-1.0
+
+executable FindHigherOrder
+  -- other-modules:   
+  -- other-extensions:
+  build-depends:         g2
+                       , base >= 4.8 && < 5
+                       , containers
+                       , directory
+                       , filepath >= 1.4 && <= 1.6
+                       , ghc
+                       , text
+                       , unordered-containers >= 0.2 && < 0.3
+  default-language:    Haskell2010
+  ghc-options:         -threaded -Wall
+  -- ghc-prof-options:    -fprof-auto "-with-rtsopts=-p"
+  hs-source-dirs:      find-higher-order
+  main-is:             Main.hs
+
+executable SeqGen
+  -- other-modules:   
+  -- other-extensions:
+  build-depends:         g2
+                       , base >= 4.8 && < 5
+                       , clock
+                       , containers
+                       , directory
+                       , mtl
+                       , optparse-applicative
+                       , process
+                       , temporary-rc
+                       , text
+                       , unordered-containers >= 0.2 && < 0.3
+  default-language:    Haskell2010
+  ghc-options:         -threaded -Wall
+  -- ghc-prof-options:    -fprof-auto "-with-rtsopts=-p"
+  hs-source-dirs:      seq-gen
+  main-is:             Main.hs

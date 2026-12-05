@@ -28,7 +28,6 @@ import G2.Language
 import G2.Lib.Printers
 import qualified G2.Language.ExprEnv as E
 import qualified G2.Language.Stack as S
-import qualified G2.Language.Typing as TY
 import G2.Solver
 import G2.Equiv.Config
 
@@ -53,26 +52,21 @@ runG2ForNebula :: Solver solver =>
                     Config ->
                     NebulaConfig ->
                     Bindings ->
-                    IO ([ExecRes EquivTracker], Bindings)
+                    IO ([ExecRes EquivTracker], GotUnknown, Bindings)
 runG2ForNebula solver state h_opp track_opp config nc bindings = do
     --SomeSolver solver <- initSolver config
     let simplifier = IdSimplifier
         sym_config = PreserveAllMC
-        {-
-        sym_config = addSearchNames (namesList $ track state)
-                   $ addSearchNames (input_names bindings)
-                   $ addSearchNames (M.keys $ deepseq_walkers bindings) emptyMemConfig
-        -}
 
         state' = state { track = (track state) { saw_tick = Nothing } }
 
-    (in_out, bindings') <- case rewriteRedHaltOrd solver simplifier h_opp track_opp config nc of
+        rs = initReducerStatePG (mkPrettyGuide ())
+
+    (in_out, got_unknown, bindings') <- case rewriteRedHaltOrd solver simplifier h_opp track_opp config nc of
                 (red, hal, ord) ->
-                    SM.evalStateT (runG2WithSomes red hal ord solver simplifier sym_config state' bindings) (mkPrettyGuide ())
+                    SM.evalStateT (runG2WithSomes red hal ord noAnalysis solver simplifier sym_config state' bindings) rs
 
-    --close solver
-
-    return (in_out, bindings')
+    return (in_out, got_unknown, bindings')
 
 rewriteRedHaltOrd :: (MonadIO m, Solver solver, Simplifier simplifier) =>
                      solver ->
@@ -81,27 +75,23 @@ rewriteRedHaltOrd :: (MonadIO m, Solver solver, Simplifier simplifier) =>
                      EquivTracker ->
                      Config ->
                      NebulaConfig ->
-                     ( SomeReducer (SM.StateT PrettyGuide m) EquivTracker
-                     , SomeHalter (SM.StateT PrettyGuide m) EquivTracker
-                     , SomeOrderer EquivTracker)
+                     ( SomeReducer (SM.StateT (ReducerState EquivTracker) m) EquivTracker
+                     , SomeHalter (SM.StateT (ReducerState EquivTracker) m) (ExecRes EquivTracker) EquivTracker
+                     , SomeOrderer (SM.StateT (ReducerState EquivTracker) m) (ExecRes EquivTracker) EquivTracker)
 rewriteRedHaltOrd solver simplifier h_opp track_opp config (NC { use_labeled_errors = use_labels }) =
     let
-        share = sharing config
         state_name = Name "state" Nothing 0 Nothing
 
-        m_logger = fmap SomeReducer $ getLogger config
+        m_logger = fmap SomeReducer $ getLogger config defPrettyTrack
+        some_std_red = enforceProgressRed :== NoProgress --> stdRed config HS.empty retReplaceSymbFuncVar solver simplifier
+        extra_red = symbolicSwapperRed h_opp track_opp ~> concSymReducer use_labels ~> labeledErrorsRed
+        red = equivReducer :== NoProgress .--> extra_red :== NoProgress .--> some_std_red
     in
     (case m_logger of
-            Just logger -> SomeReducer (
-                                (stdRed share retReplaceSymbFuncVar solver simplifier <~?
-                                        enforceProgressRed) <~? labeledErrorsRed <~ concSymReducer use_labels <~ symbolicSwapperRed h_opp track_opp) .<~?
-                                        (logger .<~ SomeReducer equivReducer)
-            Nothing -> SomeReducer (
-                                ((stdRed share retReplaceSymbFuncVar solver simplifier <~?
-                                    enforceProgressRed) <~? labeledErrorsRed <~ concSymReducer use_labels <~ symbolicSwapperRed h_opp track_opp) <~?
-                                    equivReducer)
+        Just logger -> logger .~> red             
+        Nothing -> red                            
      , SomeHalter
-         (discardIfAcceptedTagHalter state_name
+         (discardIfAcceptedTagHalter True state_name
          <~> enforceProgressHalter
          <~> swhnfHalter
          <~> labeledErrorsHalter)
@@ -143,10 +133,11 @@ concSymReducer use_labels = mkSimpleReducer
                  s@(State { curr_expr = CurrExpr _ (Var (Id n t))
                           , expr_env = eenv
                           , type_env = tenv
-                          , track = EquivTracker et m total dcp opp fname })
+                          , track = EquivTracker et m total dcp opp fname
+                          , tyvar_env = tvnv })
                  b@(Bindings { name_gen = ng })
             | E.isSymbolic n eenv
-            , Just (dc_symbs, ng') <- arbDC use_labels tenv ng t n total = do
+            , Just (dc_symbs, ng') <- arbDC tvnv use_labels tenv ng t n total = do
                 let new_names = map idName $ concat $ map snd dc_symbs
                     total' = if n `elem` total
                             then foldr HS.insert total new_names
@@ -169,14 +160,15 @@ concSymReducer use_labels = mkSimpleReducer
 -- | Build a case expression with one alt for each data constructor of the given type
 -- and symbolic arguments.  Thus, the case expression could evaluate to any value of the
 -- given type.
-arbDC :: UseLabeledErrors
+arbDC :: TyVarEnv 
+      -> UseLabeledErrors
       -> TypeEnv
       -> NameGen
       -> Type
       -> Name
       -> HS.HashSet Name
       -> Maybe ([(Expr, [Id])], NameGen)
-arbDC use_labels tenv ng t n total
+arbDC tv use_labels tenv ng t n total
     | TyCon tn _:ts <- unTyApp t
     , Just adt <- HM.lookup tn tenv =
         let
@@ -196,7 +188,7 @@ arbDC use_labels tenv ng t n total
                 L.mapAccumL
                     (\ng_ dc ->
                         let
-                            anon_ts = anonArgumentTypes dc
+                            anon_ts = anonArgumentTypes $ typeOf tv dc
                             re_anon = foldr (\(i, ty) -> retype i ty) anon_ts bound_ts
                             (ars, ng_') = freshIds re_anon ng_
                         in
@@ -286,7 +278,7 @@ labeledErrorsRed = mkSimpleReducer
             | isLabeledError ce = return (Finished, [(s { exec_stack = S.empty }, rv)], b)
             | otherwise = return (NoProgress, [(s, rv)], b)
 
-labeledErrorsHalter :: Monad m => Halter m () t
+labeledErrorsHalter :: Monad m => Halter m () r t
 labeledErrorsHalter = mkSimpleHalter (const ())
                                      (\hv _ _ -> hv)
                                      stop
@@ -299,7 +291,7 @@ labeledErrorsHalter = mkSimpleHalter (const ())
 
 -- this does not account for type arguments
 argCount :: Type -> Int
-argCount = length . spArgumentTypes . PresType
+argCount = length . spArgumentTypes
 
 exprFullApp :: ExprEnv -> Expr -> Bool
 exprFullApp h e | (Tick (NamedLoc (Name p _ _ _)) f):as <- unApp e
@@ -336,7 +328,7 @@ recursionInCase (State { curr_expr = CurrExpr _ e }) =
             p == T.pack "REC" -- && containsCase sk
         _ -> False
 
-enforceProgressHalter :: Monad m => Halter m () EquivTracker
+enforceProgressHalter :: Monad m => Halter m () r EquivTracker
 enforceProgressHalter = mkSimpleHalter
                             (const ())
                             (\_ _ _ -> ())
@@ -370,7 +362,8 @@ equivReducer = mkSimpleReducer
         rr _
            s@(State { expr_env = eenv
                     , curr_expr = CurrExpr Evaluate e
-                    , track = EquivTracker et m total dcp opp fname })
+                    , track = EquivTracker et m total dcp opp fname
+                    , tyvar_env = tvnv })
            b@(Bindings { name_gen = ng })
            | isSymFuncApp eenv (removeAllTicks e) =
                 let
@@ -390,7 +383,7 @@ equivReducer = mkSimpleReducer
                         return (InProgress, [(s', ())], b)
                     Nothing ->
                         let
-                            (v, ng') = freshId (typeOf e) ng
+                            (v, ng') = freshId (typeOf tvnv e) ng
                             et' = HM.insert e' v et
                             -- carry over totality if function and all args are total
                             all_total = all (totalExpr s HS.empty []) $ unApp e'
@@ -463,7 +456,7 @@ isSymFuncApp :: ExprEnv -> Expr -> Bool
 isSymFuncApp eenv e
     | v@(Var _):(_:_) <- unApp e
     , (Var (Id f t)) <- inlineVars eenv v =
-       E.isSymbolic f eenv && hasFuncType (PresType t)
+       E.isSymbolic f eenv && hasFuncType t
     | otherwise = False
 
 removeTicks :: Expr -> Expr
@@ -474,10 +467,10 @@ removeAllTicks :: Expr -> Expr
 removeAllTicks = modifyASTs removeTicks
 
 inlineApp :: ExprEnv -> Expr -> Expr
-inlineApp eenv = mkApp . map (inlineVars eenv) . unApp
+inlineApp eenv = mkApp . map (inlineVarsInApp eenv) . unApp
 
-inlineVars :: ExprEnv -> Expr -> Expr
-inlineVars = inlineVars' HS.empty
+inlineVarsInApp :: ExprEnv -> Expr -> Expr
+inlineVarsInApp = inlineVars' HS.empty
 
 inlineVars' :: HS.HashSet Name -> ExprEnv -> Expr -> Expr
 inlineVars' seen eenv (Var (Id n _))

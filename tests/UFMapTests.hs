@@ -1,3 +1,7 @@
+{-# OPTIONS_GHC -Wno-x-partial #-}
+{-# OPTIONS_GHC -Wno-orphans #-}
+{-# OPTIONS_GHC -Wno-unrecognised-warning-flags #-}
+
 module UFMapTests where
 
 import G2.Data.UFMap
@@ -22,6 +26,7 @@ ufMapQuickcheck =
         , testProperty "insert forces in list" prop_insert_forces_in_list
         , testProperty "after joining two keys, they will return the same result from lookup" join_makes_lookup_match
         , testProperty "lookup j after joining nonpresent j with some k in the map" prop_lookup_after_joining
+        , testProperty "member return true if and only if lookup returns Just" prop_lookup_and_member
         , testProperty "if two keys are joined in the first map, they are joined after merging that map" prop_merge_preserves_joins1
         , testProperty "if two keys are joined in the second map, they are joined after merging that map" prop_merge_preserves_joins2
         , testProperty "if a key is present in two maps being merged, in will be present in the merge" prop_merge_preserves_values
@@ -80,6 +85,10 @@ prop_lookup_after_joining j ufm =
     not (L.null ks) && j `notElem` ks
     ==>
     property $ lookup j (join undefined j k ufm) == lookup k ufm
+
+prop_lookup_and_member :: Integer -> UFMap Integer Integer -> Property
+prop_lookup_and_member x uf =
+    property (isJust (lookup x uf) == member x uf)
 
 prop_merge_preserves_joins1 :: Integer
                             -> Integer
@@ -144,19 +153,19 @@ prop_merge_preserves_values_simple :: Integer
                                    -> UFMap Integer Integer
                                    -> UFMap Integer Integer
                                    -> Property
-prop_merge_preserves_values_simple x (Fn2 f2) ufm1 ufm2 =
+prop_merge_preserves_values_simple x_ (Fn2 f2) ufm1 ufm2 =
     let
         m_ufm = mergeJoiningWithKey (\_ x y -> (x + y, [])) (\_ x -> (x, [])) f2 (+) (+) (+) ufm1 ufm2
     in
-    isJust (lookup x ufm1) || isJust (lookup x ufm2)
+    isJust (lookup x_ ufm1) || isJust (lookup x_ ufm2)
     ==>
-    property (isJust (lookup x m_ufm))
+    property (isJust (lookup x_ m_ufm))
 
 prop_merge_merges_values :: Integer
                          -> UFMap Integer (S.HashSet Integer)
                          -> UFMap Integer (S.HashSet Integer)
                          -> Property
-prop_merge_merges_values x ufm1 ufm2 = 
+prop_merge_merges_values x_ ufm1 ufm2 =
     let
         m_ufm = mergeJoiningWithKey (\_ x y -> (S.union x y, []))
                                     (\_ x -> (x, []))
@@ -165,16 +174,16 @@ prop_merge_merges_values x ufm1 ufm2 =
                                     S.union
                                     S.union
                                     ufm1 ufm2
-        s1 = case lookup x ufm1 of
+        s1 = case lookup x_ ufm1 of
                     Just s -> s
                     Nothing -> S.empty 
-        s2 = case lookup x ufm2 of
+        s2 = case lookup x_ ufm2 of
                     Just s -> s
                     Nothing -> S.empty
     in
     not (S.null s1) || not (S.null s2)
     ==>
-    property (s1 `isSubsetOf` (m_ufm ! x) && s2 `isSubsetOf` (m_ufm ! x))
+    property (s1 `isSubsetOf` (m_ufm ! x_) && s2 `isSubsetOf` (m_ufm ! x_))
 
 isSubsetOf :: (Eq a, Hashable a) => S.HashSet a -> S.HashSet a -> Bool
 isSubsetOf xs ys = all (\x -> x `S.member` ys) $ S.toList xs

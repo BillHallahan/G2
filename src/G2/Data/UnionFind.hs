@@ -24,7 +24,6 @@ import Data.Hashable
 import qualified Data.HashMap.Lazy as M
 import qualified Data.HashSet as S
 import Data.IORef
-import Data.Semigroup (Semigroup (..))
 
 import System.IO.Unsafe
 
@@ -36,7 +35,7 @@ import Test.Tasty.QuickCheck
 
 data UnionFind k = UF { rank :: M.HashMap k Int
                       , parent :: IORef (M.HashMap k k) }
-                      deriving (Typeable, Data)
+                      deriving (Data)
 
 {-# NOINLINE empty #-}
 -- | A `UnionFind` with nothing unioned. 
@@ -113,7 +112,7 @@ find x h =
     unsafePerformIO (do
         h_par <- readIORef (parent h)
         let (cx, f) = findAux x h_par
-        atomicWriteIORef (parent h) f
+        cx `seq` f `seq` atomicWriteIORef (parent h) f
         return cx
     )
 

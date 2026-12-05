@@ -20,16 +20,22 @@ module G2.Language.PathConds ( PathConds
                              , fromHashedList
                              , map
                              , mapHashedPCs
+                             , concatMapHashedPCs
+                             , mapPathCondsSCC
+                             , mapMaybePathCondsSCC
                              , map'
                              , filter
+                             , firstJust
                              , alter
                              , alterHashed
                              , unionAlterHashed
                              , insert
                              , null
                              , number
+                             , join
                              , relatedSets
                              , scc
+                             , scc'
                              , varIdsInPC
                              , varNamesInPC
                              , allIds
@@ -46,24 +52,23 @@ module G2.Language.PathConds ( PathConds
                              , mapHashedPC) where
 
 import qualified G2.Data.UFMap as UF
+import qualified G2.Data.Utils as U
 import G2.Language.AST
 import G2.Language.Ids
 import G2.Language.Naming
 import G2.Language.Syntax
 
 import Data.Coerce
-import Data.Data (Data, Typeable)
+import Data.Data (Data)
 import qualified Data.Foldable as F
-import GHC.Generics (Generic)
+import GHC.Generics
 import Data.Hashable
 import qualified Data.HashSet as HS
 import qualified Data.HashMap.Lazy as HM
 import qualified Data.List as L
 import Data.Maybe
-import Data.Monoid (Monoid (..))
 import Prelude hiding (map, filter, null)
 import qualified Prelude as P (map)
-import Data.Semigroup (Semigroup (..))
 
 -- Conceptually, the path constraints are a graph, with (Maybe Name)'s Nodes.
 -- Edges exist between any names that are in the same path constraint.
@@ -71,12 +76,12 @@ import Data.Semigroup (Semigroup (..))
 
 -- A collection of path constraints- requirements on symbolic variables.
 newtype PathConds = PathConds (UF.UFMap (Maybe Name) PCGroup)
-                    deriving (Show, Eq, Read, Generic, Typeable, Data)
+                    deriving (Show, Eq, Read, Generic, Data)
 
 instance Hashable PathConds
 
 data PCGroup = PCGroup { pcs_contains :: HS.HashSet Id, pcs :: HS.HashSet HashedPathCond}
-               deriving (Show, Eq, Read, Generic, Typeable, Data)
+               deriving (Show, Eq, Read, Generic, Data)
 
 instance Hashable PCGroup
 
@@ -107,12 +112,11 @@ unionMapMaybePCGroup f pcg =
 -- | Path conditions represent logical constraints on our current execution
 -- path. We can have path constraints enforced due to case/alt branching, due
 -- to assertion / assumptions made, or some externally coded factors.
-data PathCond = AltCond Lit Expr Bool -- ^ The expression and Lit must match
-              | ExtCond Expr Bool -- ^ The expression must be a (true) boolean
+data PathCond = ExtCond Expr Bool -- ^ The expression must be a (true) boolean
               | SoftPC PathCond -- ^ A `PathCond` to satisfy if possible, but which is not absolutely required.
               | MinimizePC Expr -- ^ An expression to minimize
               | AssumePC Id Integer (HS.HashSet HashedPathCond) -- ^ An implication- if the `Id` equals the integer, that implies the `HashedPathCond` in the `HS.HashSet`
-              deriving (Show, Eq, Read, Generic, Typeable, Data)
+              deriving (Show, Eq, Read, Generic, Data)
 
 type Constraint = PathCond
 type Assertion = PathCond
@@ -120,7 +124,6 @@ type Assertion = PathCond
 instance Hashable PathCond where
     hashWithSalt s pc = s `hashWithSalt` hash pc
 
-    hash (AltCond l e b) = (1 :: Int) `hashWithSalt` l `hashWithSalt` e `hashWithSalt` b
     hash (ExtCond e b) = (2 :: Int) `hashWithSalt` e `hashWithSalt` b
     hash (SoftPC pc) = (3 :: Int) `hashWithSalt` pc
     hash (MinimizePC e) = (4 :: Int) `hashWithSalt` e
@@ -153,6 +156,28 @@ map f = fromList . L.map f . toList
 mapHashedPCs :: (HashedPathCond -> HashedPathCond) -> PathConds -> PathConds
 mapHashedPCs f = fromHashedList . L.map f . toHashedList
 
+concatMapHashedPCs :: (HashedPathCond -> [HashedPathCond]) -> PathConds -> PathConds
+concatMapHashedPCs f = fromHashedList . L.concatMap f . toHashedList
+
+-- | Apply a mapping to all PathConds that are in the same SCC as PathConds with some `Name`.
+mapPathCondsSCC :: Name -> (PathCond -> PathCond) -> PathConds -> PathConds
+mapPathCondsSCC n f (PathConds uf) | Just pcg <- UF.lookup (Just n) uf =
+    let
+        pcs' = HS.map (mapHashedPC f) $ pcs pcg
+        pcs_c = HS.fromList . concatMap varIdsInPC $ HS.map unhashedPC pcs'
+        uf' = UF.insert (Just n) (pcg { pcs_contains = pcs_c, pcs = pcs'}) uf
+    in
+    PathConds uf'
+mapPathCondsSCC _ _ pc = pc
+
+-- | Filter the PathConds to the SCC for the given Name. Then, apply the passed
+-- function to the PathConds. Discard those which return `Nothing`. For all that
+-- return `Just x`, return `x` in the list.
+mapMaybePathCondsSCC :: Name -> (PathCond -> Maybe a) -> PathConds -> [a]
+mapMaybePathCondsSCC n f (PathConds uf) | Just pcg <- UF.lookup (Just n) uf = 
+    mapMaybe (f . unhashedPC) . HS.toList $ pcs pcg
+mapMaybePathCondsSCC _ _ _ = []
+
 map' :: (PathCond -> a) -> PathConds -> [a]
 map' f = L.map f . toList
 
@@ -160,6 +185,9 @@ filter :: (PathCond -> Bool) -> PathConds -> PathConds
 filter f = fromHashedList 
          . L.filter (f . unhashedPC)
          . toHashedList
+
+firstJust :: (PathCond -> Maybe a) -> PathConds -> Maybe a
+firstJust f = U.firstJust f . toList
 
 alter :: (PathCond -> Maybe PathCond) -> PathConds -> PathConds
 alter f = fromList . mapMaybe f . toList
@@ -201,7 +229,11 @@ number = length . toList
 null :: PathConds -> Bool
 null = UF.null . toUFMap
 
--- Returns a list of PathConds, where the union of the output PathConds
+-- | Join two SCCs in the PathConds, without adding any new PathCond 
+join :: Name -> Name -> PathConds -> PathConds
+join n1 n2 (PathConds uf) = PathConds (UF.join (<>) (Just n1) (Just n2) uf)
+
+-- | Returns a list of PathConds, where the union of the output PathConds
 -- is the input PathConds, and the PathCond are seperated into there SCCs
 relatedSets :: PathConds -> [PathConds]
 relatedSets (PathConds ufm) =
@@ -211,7 +243,6 @@ relatedSets (PathConds ufm) =
     P.map (\(k, v) -> PathConds $ UF.insert k v c_ufm) $ HM.toList (UF.toSimpleMap ufm) 
 
 varIdsInPC :: PathCond -> [Id]
-varIdsInPC (AltCond _ e _) = varIds e
 varIdsInPC (ExtCond e _) = varIds e
 varIdsInPC (MinimizePC e) = varIds e
 varIdsInPC (SoftPC pc) = varIdsInPC pc
@@ -225,9 +256,12 @@ allIds (PathConds pc) = HS.unions . P.map pcs_contains $ UF.elems pc
 
 -- | Computes the path constraints that relate to the `Names` in the passed list.
 scc :: [Name] -> PathConds -> PathConds
-scc ns (PathConds pcc) =
+scc ns = scc' (L.map Just ns)  
+
+scc' :: [Maybe Name] -> PathConds -> PathConds
+scc' ns (PathConds pcc) =
     let
-        ns' = P.map (flip UF.find pcc . Just) ns
+        ns' = P.map (flip UF.find pcc) ns
     in
     PathConds $ UF.filterWithKey (\k _ -> k `L.elem` ns') pcc
 
@@ -309,30 +343,23 @@ instance ASTContainer PathConds Type where
 
 instance ASTContainer PathCond Expr where
     containedASTs (ExtCond e _ )   = [e]
-    containedASTs (AltCond _ e _) = [e]
-    containedASTs (MinimizePC e) = containedASTs e
+    containedASTs (MinimizePC e) = [e]
     containedASTs (SoftPC pc) = containedASTs pc
     containedASTs (AssumePC _ _ pc) = containedASTs pc
 
-    modifyContainedASTs f (ExtCond e b) = ExtCond (modifyContainedASTs f e) b
-    modifyContainedASTs f (AltCond a e b) =
-        AltCond (modifyContainedASTs f a) (modifyContainedASTs f e) b
-    modifyContainedASTs f (MinimizePC e) = MinimizePC $ modifyContainedASTs f e
+    modifyContainedASTs f (ExtCond e b) = ExtCond (f e) b
+    modifyContainedASTs f (MinimizePC e) = MinimizePC $ f e
     modifyContainedASTs f (SoftPC pc) = SoftPC $ modifyContainedASTs f pc
     modifyContainedASTs f (AssumePC i num pc) = AssumePC i num (modifyContainedASTs f pc)
 
 instance ASTContainer PathCond Type where
     containedASTs (ExtCond e _)   = containedASTs e
-    containedASTs (AltCond e a _) = containedASTs e ++ containedASTs a
     containedASTs (MinimizePC pc) = containedASTs pc
     containedASTs (SoftPC pc) = containedASTs pc
     containedASTs (AssumePC i _ pc) = containedASTs i ++ containedASTs pc
 
     modifyContainedASTs f (ExtCond e b) = ExtCond e' b
       where e' = modifyContainedASTs f e
-    modifyContainedASTs f (AltCond e a b) = AltCond e' a' b
-      where e' = modifyContainedASTs f e
-            a' = modifyContainedASTs f a
     modifyContainedASTs f (MinimizePC pc) = MinimizePC $ modifyContainedASTs f pc
     modifyContainedASTs f (SoftPC pc) = SoftPC $ modifyContainedASTs f pc
     modifyContainedASTs f (AssumePC i num pc) = AssumePC (modifyContainedASTs f i) num (modifyContainedASTs f pc)
@@ -379,19 +406,16 @@ instance Ided PCGroup where
     ids = ids . pcs
 
 instance Named PathCond where
-    names (AltCond _ e _) = names e
     names (ExtCond e _) = names e
     names (MinimizePC pc) = names pc
     names (SoftPC pc) = names pc
     names (AssumePC i _ pc) = names i <> names pc
 
-    rename old new (AltCond l e b) = AltCond l (rename old new e) b
     rename old new (ExtCond e b) = ExtCond (rename old new e) b
     rename old new (MinimizePC pc) = MinimizePC (rename old new pc)
     rename old new (SoftPC pc) = SoftPC (rename old new pc)
     rename old new (AssumePC i num pc) = AssumePC (rename old new i) num (rename old new pc)
 
-    renames hm (AltCond l e b) = AltCond l (renames hm e) b
     renames hm (ExtCond e b) = ExtCond (renames hm e) b
     renames hm (MinimizePC pc) = MinimizePC (renames hm pc)
     renames hm (SoftPC pc) = SoftPC (renames hm pc)
@@ -401,14 +425,13 @@ instance Ided PathConds where
     ids = ids . toUFMap
 
 instance Ided PathCond where
-    ids (AltCond _ e _) = ids e
     ids (ExtCond e _) = ids e
     ids (MinimizePC pc) = ids pc
     ids (SoftPC pc) = ids pc
     ids (AssumePC i _ pc) = ids i ++ ids pc
 
 data HashedPathCond = HashedPC PathCond {-# UNPACK #-} !Int
-              deriving (Show, Read, Typeable, Data)
+              deriving (Show, Read, Data)
 
 hashedPC :: PathCond -> HashedPathCond
 hashedPC pc = HashedPC pc (hash pc)

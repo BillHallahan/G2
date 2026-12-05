@@ -1,9 +1,10 @@
-{-# LANGUAGE IncoherentInstances #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module G2.Language.Expr ( module G2.Language.Casts
                         , eqUpToTypes
+                        , eqUpToTypesInline
+                        , eqUpToTypesInlineIgnoringTicks
                         , unApp
                         , mkApp
                         , mkDCTrue
@@ -11,16 +12,21 @@ module G2.Language.Expr ( module G2.Language.Casts
                         , mkTrue
                         , mkFalse
                         , mkBool
+                        , toBool
                         , mkDCInt
                         , mkDCInteger
+                        , mkDCWord
                         , mkDCFloat
                         , mkDCDouble
                         , mkDCChar
                         , mkCons
                         , mkEmpty
+                        , mkG2List
                         , mkJust
                         , mkNothing
                         , mkUnit
+                        , mkDCUnit
+                        , mkPrimTuple
 
                         , mkIdentity
                         , mkEqExpr
@@ -39,9 +45,14 @@ module G2.Language.Expr ( module G2.Language.Casts
 
                         , mkEqPrimExpr
 
+                        , getPrimWrapperAndPrim
+                        , isPrimWrapperDC
+                        , isPrimWrapperName
+
                         , isData
                         , isLit
                         , isLam
+                        , isApp
                         , isADT
 
                         , replaceVar
@@ -54,6 +65,7 @@ module G2.Language.Expr ( module G2.Language.Casts
                         , modifyLamTop
                         , nonDataFunctionCalls
                         , appCenter
+                        , appCenterThroughTicks
                         , mapArgs
                         , mkLams
                         , elimAsserts
@@ -61,6 +73,7 @@ module G2.Language.Expr ( module G2.Language.Casts
                         , assertsToAssumes
                         , leadingLamUsesIds
                         , leadingLamIds
+                        , lamIds
                         , insertInLams
                         , maybeInsertInLams
                         , inLams
@@ -69,6 +82,7 @@ module G2.Language.Expr ( module G2.Language.Casts
                         , replaceASTs
                         , args
                         , passedArgs
+                        , appArgs
                         , vars
                         , varIds
                         , varNames
@@ -78,46 +92,98 @@ module G2.Language.Expr ( module G2.Language.Casts
                         , alphaReduction
                         , varBetaReduction
                         , etaExpandTo
-                        , mkStrict
-                        , mkStrict_maybe) where
 
+                        , stripAllTicks
+
+                        , renameLamVars
+
+                        , inlineVars
+                        , inlineVarsExcluding
+                        , symbolicVarsInline) where
+
+import G2.Data.Utils
 import G2.Language.AST
 import G2.Language.Casts
+import G2.Language.ExprEnv (ExprEnv)
 import qualified G2.Language.ExprEnv as E
+import G2.Language.KnownValues (KnownValues)
 import qualified G2.Language.KnownValues as KV
 import G2.Language.Naming
-import G2.Language.Support
 import G2.Language.Syntax
 import G2.Language.Typing
+import G2.Language.TypeEnv
+import G2.Language.TyVarEnv
 import G2.Language.Primitives
 
-import Data.Foldable
+import Control.Monad
+import qualified Control.Monad.State.Lazy as SM
+import qualified Data.HashSet as HS
 import qualified Data.Map as M
-import Data.Maybe
 import Data.Semigroup
 
+data EqTickCheck = CheckTicks | IgnoreTicks deriving Eq
+
 eqUpToTypes :: Expr -> Expr -> Bool
-eqUpToTypes (Var (Id n _)) (Var (Id n' _)) = n == n'
-eqUpToTypes (Lit l) (Lit l') = l == l'
-eqUpToTypes (Prim p _) (Prim p' _) = p == p'
-eqUpToTypes (Data (DataCon n _)) (Data (DataCon n' _)) = n == n'
-eqUpToTypes (App e1 e2) (App e1' e2') = e1 `eqUpToTypes` e1' && e2 `eqUpToTypes` e2'
-eqUpToTypes (Lam lu (Id n _) e) (Lam lu' (Id n' _) e') = lu == lu' && n == n' && e `eqUpToTypes` e'
-eqUpToTypes (Let b e) (Let b' e') =
-    let
-        be_eq = all (\((Id n _, be), (Id n' _, be')) -> n == n' && be `eqUpToTypes` be') $ zip b b'
-    in
-    be_eq && e `eqUpToTypes` e'
-eqUpToTypes (Case _ _ _ _) (Case _ _ _ _) = error "Case not supported"
-eqUpToTypes (Type _) (Type _) = True
-eqUpToTypes (Cast e _) (Cast e' _) = e `eqUpToTypes` e'
-eqUpToTypes (Coercion _) (Coercion _) = True
-eqUpToTypes (Tick _ e) (Tick _ e') = e `eqUpToTypes` e'
-eqUpToTypes (NonDet es) (NonDet es') = all (uncurry eqUpToTypes) $ zip es es'
-eqUpToTypes (SymGen _) (SymGen _) = True
-eqUpToTypes (Assume _ _ _) (Assume _ _ _) = True
-eqUpToTypes (Assert _ _ _) (Assert _ _ _) = True
-eqUpToTypes _ _ = False
+eqUpToTypes = eqUpToTypesInline HS.empty E.empty
+
+eqUpToTypesInline :: HS.HashSet Name -- ^ Names not to inline
+                  -> ExprEnv
+                  -> Expr
+                  -> Expr
+                  -> Bool
+eqUpToTypesInline = eqUpToTypesInline' CheckTicks
+
+eqUpToTypesInlineIgnoringTicks :: HS.HashSet Name -- ^ Names not to inline
+                               -> ExprEnv
+                               -> Expr
+                               -> Expr
+                               -> Bool
+eqUpToTypesInlineIgnoringTicks = eqUpToTypesInline' IgnoreTicks
+
+eqUpToTypesInline' :: EqTickCheck
+                   -> HS.HashSet Name -- ^ Names not to inline
+                   -> ExprEnv
+                   -> Expr
+                   -> Expr
+                   -> Bool
+eqUpToTypesInline' eq_ticks_check no_inline eenv = go no_inline no_inline
+    where
+        go _ _ (Var (Id n _)) (Var (Id n' _))
+            | n == n' = True
+        go seen1 seen2 (Var (Id n _)) e2
+            | HS.member n seen1 = False
+            | Just (E.Conc e1) <- E.lookupConcOrSym n eenv = go (HS.insert n seen1) seen2 e1 e2
+        go seen1 seen2 e1 (Var (Id n _))
+            | HS.member n seen2 = False
+            | Just (E.Conc e2) <- E.lookupConcOrSym n eenv = go seen1 (HS.insert n seen2) e1 e2
+        go _ _ (Lit l) (Lit l') = l == l'
+        go _ _ (Prim p _) (Prim p' _) = p == p'
+        go _ _ (Data (DataCon n _ _ _)) (Data (DataCon n' _ _ _)) = n == n'
+        go seen1 seen2 (App e1 e2) (App e1' e2') = go seen1 seen2 e1 e1' && go seen1 seen2 e2 e2'
+        go seen1 seen2 (Lam lu (Id n _) e) (Lam lu' (Id n' _) e') = lu == lu' && n == n' && go seen1 seen2 e e'
+        go seen1 seen2 (Let b e) (Let b' e') =
+            let
+                be_eq = all (\((Id n _, be), (Id n' _, be')) -> n == n' && go seen1 seen2 be be') $ zip b b'
+            in
+            be_eq && go seen1 seen2 e e'
+        go seen1 seen2 (Case e1 _ _ as1) (Case e2 _ _ as2) =
+            go seen1 seen2 e1 e2 && all (uncurry (goAlt seen1 seen2)) (zip as1 as2)
+        go _ _ (Type _) (Type _) = True
+        go seen1 seen2 (Cast e _) (Cast e' _) = go seen1 seen2 e e'
+        go _ _ (Coercion _) (Coercion _) = True
+
+        go seen1 seen2 (Tick _ e) (Tick _ e') = go seen1 seen2 e e'
+        go seen1 seen2 (Tick _ e) e' | eq_ticks_check == IgnoreTicks = go seen1 seen2 e e'
+        go seen1 seen2 e (Tick _ e') | eq_ticks_check == IgnoreTicks = go seen1 seen2 e e'
+
+        go seen1 seen2 (NonDet es) (NonDet es') = all (uncurry (go seen1 seen2)) $ zip es es'
+        go _ _ (SymGen _ _) (SymGen _ _) = True
+        go _ _ (Assume _ _ _) (Assume _ _ _) = True
+        go _ _ (Assert _ _ _) (Assert _ _ _) = True
+        go _ _ _ _ = False
+
+        goAlt seen1 seen2 (Alt match1 e1) (Alt match2 e2) = match1 == match2 && go seen1 seen2 e1 e2
+
 
 -- | Unravels the application spine.
 unApp :: Expr -> [Expr]
@@ -136,49 +202,76 @@ mkApp (e:[]) = e
 mkApp (e1:e2:es) = mkApp (App e1 e2 : es)
 
 mkDCInt :: KnownValues -> TypeEnv -> Expr
-mkDCInt kv tenv = Data . fromJust $ getDataCon tenv (KV.tyInt kv) (KV.dcInt kv)
+mkDCInt kv tenv = Data . fromJustErr "mkDCInt" $ getDataCon tenv (KV.tyInt kv) (KV.dcInt kv)
 
 mkDCInteger :: KnownValues -> TypeEnv -> Expr
-mkDCInteger kv tenv = Data . fromJust $ getDataCon tenv (KV.tyInteger kv) (KV.dcInteger kv)
+mkDCInteger kv tenv = Data . fromJustErr "mkDCInteger"  $ getDataCon tenv (KV.tyInteger kv) (KV.dcInteger kv)
+
+mkDCWord :: KnownValues -> TypeEnv -> Expr
+mkDCWord kv tenv = Data . fromJustErr "mkDCWord" $ getDataCon tenv (KV.tyWord kv) (KV.dcWord kv)
 
 mkDCFloat :: KnownValues -> TypeEnv -> Expr
-mkDCFloat kv tenv = Data . fromJust $ getDataCon tenv (KV.tyFloat kv) (KV.dcFloat kv)
+mkDCFloat kv tenv = Data . fromJustErr "mkDCFloat" $ getDataCon tenv (KV.tyFloat kv) (KV.dcFloat kv)
 
 mkDCDouble :: KnownValues -> TypeEnv -> Expr
-mkDCDouble kv tenv = Data . fromJust $ getDataCon tenv (KV.tyDouble kv) (KV.dcDouble kv)
+mkDCDouble kv tenv = Data . fromJustErr "mkDCDouble" $ getDataCon tenv (KV.tyDouble kv) (KV.dcDouble kv)
 
 mkDCChar :: KnownValues -> TypeEnv -> Expr
-mkDCChar kv tenv = Data . fromJust $ getDataCon tenv (KV.tyChar kv) (KV.dcChar kv)
+mkDCChar kv tenv = Data . fromJustErr "mkDCChar" $ getDataCon tenv (KV.tyChar kv) (KV.dcChar kv)
 
 mkDCTrue :: KnownValues -> TypeEnv -> DataCon
-mkDCTrue kv tenv = fromJust $ getDataCon tenv (KV.tyBool kv) (KV.dcTrue kv)
+mkDCTrue kv tenv = fromJustErr "mkDCTrue" $ getDataCon tenv (KV.tyBool kv) (KV.dcTrue kv)
 
 mkDCFalse :: KnownValues -> TypeEnv -> DataCon
-mkDCFalse kv tenv = fromJust $ getDataCon tenv (KV.tyBool kv) (KV.dcFalse kv)
+mkDCFalse kv tenv = fromJustErr "mkDCFalse" $ getDataCon tenv (KV.tyBool kv) (KV.dcFalse kv)
 
 mkTrue :: KnownValues -> Expr
-mkTrue kv = Data $ DataCon (KV.dcTrue kv) (TyCon (KV.tyBool kv) TYPE)
+mkTrue kv = Data $ DataCon (KV.dcTrue kv) (TyCon (KV.tyBool kv) TYPE) [] []
 
 mkFalse :: KnownValues -> Expr
-mkFalse kv = Data $ DataCon (KV.dcFalse kv) (TyCon (KV.tyBool kv) TYPE)
+mkFalse kv = Data $ DataCon (KV.dcFalse kv) (TyCon (KV.tyBool kv) TYPE) [] []
 
 mkBool :: KnownValues -> Bool -> Expr
 mkBool kv b = if b then mkTrue kv else mkFalse kv
 
+toBool :: KnownValues -> Expr -> Maybe Bool
+toBool kv (Data dc) | dc_name dc == KV.dcTrue kv = Just True
+                    | dc_name dc == KV.dcFalse kv = Just False
+toBool _ _ = Nothing
+
 mkCons :: KnownValues -> TypeEnv -> Expr
-mkCons kv tenv = Data . fromJust $ getDataCon tenv (KV.tyList kv) (KV.dcCons kv)
+mkCons kv tenv = Data . fromJustErr "mkCons" $ getDataCon tenv (KV.tyList kv) (KV.dcCons kv)
 
 mkEmpty :: KnownValues -> TypeEnv -> Expr
-mkEmpty kv tenv = Data . fromJust $ getDataCon tenv (KV.tyList kv) (KV.dcEmpty kv)
+mkEmpty kv tenv = Data . fromJustErr "mkEmpty" $ getDataCon tenv (KV.tyList kv) (KV.dcEmpty kv)
+ 
+-- | Construct a G2 list `Expr` containing a list of `Expr`s
+mkG2List :: KnownValues
+         -> TypeEnv
+         -> Type -- ^ The type of the values in the list.
+         -> [Expr]
+         -> Expr
+mkG2List kv tenv t = foldr go (App emp (Type t))
+    where
+        cons = mkCons kv tenv
+        emp = mkEmpty kv tenv
+
+        go e es = App (App (App cons (Type t)) e) es
 
 mkJust :: KnownValues -> TypeEnv -> Expr
-mkJust kv tenv = Data . fromJust $ getDataCon tenv (KV.tyMaybe kv) (KV.dcJust kv)
+mkJust kv tenv = Data . fromJustErr "mkJust" $ getDataCon tenv (KV.tyMaybe kv) (KV.dcJust kv)
 
 mkNothing :: KnownValues -> TypeEnv -> Expr
-mkNothing kv tenv = Data . fromJust $ getDataCon tenv (KV.tyMaybe kv) (KV.dcNothing kv)
+mkNothing kv tenv = Data . fromJustErr "mkNothing" $ getDataCon tenv (KV.tyMaybe kv) (KV.dcNothing kv)
 
 mkUnit :: KnownValues -> TypeEnv -> Expr
-mkUnit kv tenv = Data . fromJust $ getDataCon tenv (KV.tyUnit kv) (KV.dcUnit kv)
+mkUnit kv tenv = Data $ mkDCUnit kv tenv
+
+mkDCUnit :: KnownValues -> TypeEnv -> DataCon
+mkDCUnit kv tenv = fromJustErr "mkDCUnit" $ getDataCon tenv (KV.tyUnit kv) (KV.dcUnit kv)
+
+mkPrimTuple :: KnownValues -> TypeEnv -> Expr
+mkPrimTuple kv tenv = Data . fromJustErr "mkPrimTuple" $ getDataCon tenv (KV.tyPrimTuple kv) (KV.dcPrimTuple kv)
 
 mkIdentity :: Type -> Expr
 mkIdentity t =
@@ -187,13 +280,13 @@ mkIdentity t =
     in
     Lam TermL x (Var x)
 
-mkEqExpr :: KnownValues -> Expr -> Expr -> Expr
-mkEqExpr kv e1 e2 = App (App eq e1) e2
-    where eq = mkEqPrimType (typeOf e1) kv
+mkEqExpr :: TyVarEnv -> KnownValues -> Expr -> Expr -> Expr
+mkEqExpr tv kv e1 e2 = App (App eq e1) e2
+    where eq = mkEqPrimType (typeOf tv e1) kv
 
-mkEqPrimExpr :: KnownValues -> Expr -> Expr -> Expr
-mkEqPrimExpr kv e1 e2 = App (App eq e1) e2
-    where eq = mkEqPrimType (typeOf e1) kv
+mkEqPrimExpr :: TyVarEnv -> KnownValues -> Expr -> Expr -> Expr
+mkEqPrimExpr tv kv e1 e2 = App (App eq e1) e2
+    where eq = mkEqPrimType (typeOf tv e1) kv
 
 mkGeIntExpr :: KnownValues -> Expr -> Integer -> Expr
 mkGeIntExpr kv e num = App (App ge e) (Lit (LitInt num))
@@ -237,6 +330,22 @@ mkRealExtractOrd kv = Var $ Id (KV.realExtractOrd kv) TyUnknown
 mkOrdExtractEq :: KnownValues -> Expr
 mkOrdExtractEq kv = Var $ Id (KV.ordExtractEq kv) TyUnknown
 
+getPrimWrapperAndPrim :: KnownValues -> Expr -> Maybe (DataCon, Expr)
+getPrimWrapperAndPrim kv (App (Data dc) lit_e) | isPrimWrapperDC kv dc = Just (dc, lit_e)
+getPrimWrapperAndPrim _ _ = Nothing
+
+isPrimWrapperDC :: KnownValues -> DataCon -> Bool
+isPrimWrapperDC kv (DataCon { dc_name = n }) = isPrimWrapperName kv n
+
+isPrimWrapperName :: KnownValues -> Name -> Bool
+isPrimWrapperName kv n =
+       n == KV.dcInt kv
+    || n == KV.dcInteger kv
+    || n == KV.dcWord kv
+    || n == KV.dcFloat kv
+    || n == KV.dcDouble kv
+    || n == KV.dcChar kv
+
 isData :: Expr -> Bool
 isData (Data _) = True
 isData _ = False
@@ -248,6 +357,10 @@ isLit _ = False
 isLam :: Expr -> Bool
 isLam (Lam _ _ _) = True
 isLam _ = False
+
+isApp :: Expr -> Bool
+isApp (App _ _) = True
+isApp _ = False
 
 isADT :: Expr -> Bool
 isADT e
@@ -349,6 +462,12 @@ appCenter :: Expr -> Expr
 appCenter (App a _) = appCenter a
 appCenter e = e
 
+appCenterThroughTicks :: Expr -> Expr
+appCenterThroughTicks e =
+    case appCenter e of
+        Tick _ e' -> appCenterThroughTicks e'
+        e' -> e'
+
 mapArgs :: (Expr -> Expr) -> Expr -> Expr
 mapArgs f (App e e') = App (mapArgs f e) (f e')
 mapArgs _ e = e
@@ -404,7 +523,7 @@ simplifyLams :: ASTContainer c Expr => c -> c
 simplifyLams = modifyASTs simplifyLams'
 
 simplifyLams' :: Expr -> Expr
-simplifyLams' (App (Lam _ i e1) e2) = replaceASTs (Var i) e2 e1
+simplifyLams' (App (Lam _ i e1) e2) = replaceVar (idName i) e2 e1
 simplifyLams' e = e
 
 leadingLamUsesIds :: Expr -> [(LamUse, Id)]
@@ -414,6 +533,12 @@ leadingLamUsesIds _ = []
 leadingLamIds :: Expr -> [Id]
 leadingLamIds (Lam _ i e) = i:leadingLamIds e
 leadingLamIds _ = []
+
+lamIds :: ASTContainer m Expr => m -> HS.HashSet Id
+lamIds = evalASTs go
+    where
+        go (Lam _ i _) = HS.singleton i
+        go _ = HS.empty
 
 flattenLets :: ASTContainer m Expr => m -> m
 flattenLets = modifyASTs flattenLet
@@ -449,6 +574,9 @@ passedArgs' :: Expr -> [Expr]
 passedArgs' (App e e') = e':passedArgs' e
 passedArgs' _ = []
 
+appArgs :: Expr -> [Expr]
+appArgs = (drop 1) . unApp
+
 --Returns all Vars in an ASTContainer
 vars :: (ASTContainer m Expr) => m -> [Id]
 vars = evalASTs vars'
@@ -472,9 +600,14 @@ symbVars' eenv (Id n _) = E.isSymbolic n eenv
 freeVars :: ASTContainer m Expr => E.ExprEnv -> m -> [Id]
 freeVars eenv = evalASTsMonoid (freeVars' eenv)
 
+freeAltMatch :: AltMatch -> [Id]
+freeAltMatch (DataAlt _ is) = is
+freeAltMatch _ = []
+
 freeVars' :: E.ExprEnv -> [Id] -> Expr -> ([Id], [Id])
 freeVars' _ _ (Let b _) = (map fst b, [])
 freeVars' _ _ (Lam _ b _) = ([b], [])
+freeVars' _ _ (Case _ b _ alt) = (b:concatMap (freeAltMatch . altMatch) alt, [])
 freeVars' eenv bound (Var i) =
     if E.member (idName i) eenv || i `elem` bound then
         ([], [])
@@ -485,7 +618,7 @@ freeVars' _ _ _ = ([], [])
 alphaReduction :: ASTContainer m Expr => m -> m
 alphaReduction = modifyASTsMonoid alphaReduction'
 
-alphaReduction' :: Max Int -> Expr -> (Expr, Max Int)
+alphaReduction' :: Max Unique -> Expr -> (Expr, Max Unique)
 alphaReduction' mi l@(Lam u i@(Id (Name n m ii lo) t) e) =
     let
         mi' = mi + 1
@@ -498,13 +631,13 @@ alphaReduction' mi l@(Lam u i@(Id (Name n m ii lo) t) e) =
 alphaReduction' m e = (e, m)
 
 -- |  Performs beta reduction, if a Var is being applied 
-varBetaReduction :: ASTContainer m Expr => m -> m
-varBetaReduction = modifyASTs varBetaReduction'
+varBetaReduction :: ASTContainer m Expr => TyVarEnv ->  m -> m
+varBetaReduction tv m = modifyASTs (varBetaReduction' tv) m 
 
-varBetaReduction' :: Expr -> Expr
-varBetaReduction' a@(App (Lam _ i e) (Var v)) = 
-    if not (isTYPE . typeOf $ i) then replaceLamIds i v e else a
-varBetaReduction' e = e
+varBetaReduction' :: TyVarEnv -> Expr -> Expr
+varBetaReduction' tv a@(App (Lam _ i e) (Var v)) = 
+    if not (isTYPE . typeOf tv $ i) then replaceLamIds i v e else a
+varBetaReduction' _ e = e
 
 replaceLamIds :: Id -> Id -> Expr -> Expr
 replaceLamIds i i' v@(Var v') = if i == v' then Var i' else v
@@ -537,18 +670,18 @@ replaceLamIds i i' e = modifyChildren (replaceLamIds i i') e
 --      @ (\x -> undefined x) `seq` 1 @
 -- because the first will call undefined, and error, whereas the second will
 -- evaluate to 1.
-etaExpandTo :: ExprEnv -> NameGen -> Int -> Expr -> (Expr, NameGen)
-etaExpandTo eenv ng n (Lam u i e) =
+etaExpandTo :: TyVarEnv ->  ExprEnv -> NameGen -> Int -> Expr -> (Expr, NameGen)
+etaExpandTo tv eenv ng n (Lam u i e) =
     let
-        (e', ng') = etaExpandTo eenv ng n e
+        (e', ng') = etaExpandTo tv eenv ng n e
     in
     (Lam u i e', ng')
-etaExpandTo eenv ng n e = etaExpandTo' eenv ng n e
+etaExpandTo tv eenv ng n e = etaExpandTo' tv eenv ng n e
 
-etaExpandTo' :: ExprEnv -> NameGen -> Int -> Expr -> (Expr, NameGen)
-etaExpandTo' eenv ng n e = (addLamApps fn (typeOf e) e, ng')
+etaExpandTo' :: TyVarEnv -> ExprEnv -> NameGen -> Int -> Expr -> (Expr, NameGen)
+etaExpandTo' tv eenv ng n e = (addLamApps fn (typeOf tv e) e, ng')
     where
-        n' = n `min` numArgs e
+        n' = n `min` numArgs (typeOf tv e)
         n'' = validN eenv M.empty n' e
 
         (fn, ng') = freshNames n'' ng
@@ -585,50 +718,61 @@ etaExpandTo' eenv ng n e = (addLamApps fn (typeOf e) e, ng')
             Lam TermL (Id ln t) (App (addLamApps ns t' e') (Var (Id ln t)))
         addLamApps _ _ e' = e'
 
+stripAllTicks :: ASTContainer m Expr => m -> m
+stripAllTicks = modifyASTs stripTicks
 
--- | Forces the complete evaluation of an expression
-mkStrict :: (ASTContainer m Expr) => Walkers -> m -> m
-mkStrict w = modifyContainedASTs (mkStrict' w)
+stripTicks :: Expr -> Expr
+stripTicks (Tick _ e) = stripTicks e
+stripTicks e = e
 
-mkStrict' :: Walkers -> Expr -> Expr
-mkStrict' w e =
-    let
-        rt = returnType e
-        t = tyAppCenter rt
-        ts = tyAppArgs rt
-    in
-    case t of
-        (TyCon n _) -> case M.lookup n w of
-            Just i -> App (foldl' (App) (Var i) (map Type ts ++ map (typeToWalker w) ts)) e
-            Nothing -> error $ "mkStrict: failed to find walker with type: " ++ show n
-        _ -> error $ "No walker found in mkStrict\n e = " ++ show e ++ "\nt = " ++ show (typeOf e) ++ "\nret = " ++ show (returnType e)
+inlineVars :: ASTContainer c Expr => ExprEnv -> c -> c
+inlineVars eenv = modifyContainedASTs (inlineVars' HS.empty eenv)
 
-typeToWalker :: Walkers -> Type -> Expr
-typeToWalker w t
-  | TyCon n _ <- tyAppCenter t
-  , ts <- tyAppArgs t =
-  case M.lookup n w of
-    Just i -> foldl' (App) (Var i) (map Type ts ++ map (typeToWalker w) ts)
-    Nothing -> error $ "typeToWalker: failed to find type: " ++ show n
-typeToWalker _ t = mkIdentity t
+inlineVarsExcluding :: ASTContainer c Expr => HS.HashSet Name -> ExprEnv -> c -> c
+inlineVarsExcluding exclude eenv = modifyContainedASTs (inlineVars' exclude eenv)
 
-mkStrict_maybe :: Walkers -> Expr -> Maybe Expr
-mkStrict_maybe w e =
-    let
-        t = tyAppCenter (typeOf e)
-        ts = tyAppArgs (typeOf e)
-    in
-    case t of
-        (TyCon n _) -> case M.lookup n w of
-            Just i -> Just $ App (foldl' (App) (Var i) (map Type ts ++ map (typeToWalker_maybe w) ts)) e
-            Nothing -> Nothing
-        _ -> Nothing
+inlineVars' :: HS.HashSet Name -> ExprEnv -> Expr -> Expr
+inlineVars' seen eenv (Var (Id n _))
+    | not (n `HS.member` seen)
+    , Just (E.Conc e) <- E.lookupConcOrSym n eenv = inlineVars' (HS.insert n seen) eenv e
+inlineVars' seen eenv e = modifyChildren (inlineVars' seen eenv) e
 
-typeToWalker_maybe :: Walkers -> Type -> Expr
-typeToWalker_maybe w t
-  | TyCon n _ <- tyAppCenter t
-  , ts <- tyAppArgs t =
-  case M.lookup n w of
-    Just i -> foldl' (App) (Var i) (map Type ts ++ map (typeToWalker_maybe w) ts)
-    Nothing -> mkIdentity t
-typeToWalker_maybe _ t = mkIdentity t
+symbolicVarsInline :: ASTContainer c Expr =>
+                      HS.HashSet Name -- ^ Names to not inline
+                   -> E.ExprEnv
+                   -> c
+                   -> HS.HashSet Name
+symbolicVarsInline exclude eenv e =
+    SM.evalState (foldM (\hm e' -> HS.union hm <$> symbolicVarsInline' eenv e') HS.empty $ containedASTs e) exclude
+
+symbolicVarsInline' :: ExprEnv -> Expr -> SM.State (HS.HashSet Name) (HS.HashSet Name)
+symbolicVarsInline' eenv (Var (Id n _)) = do
+    seen <- SM.get
+    case n `HS.member` seen of
+        True -> return HS.empty
+        False -> case E.lookupConcOrSym n eenv of
+                        Just (E.Conc e) -> do
+                            SM.modify' (HS.insert n)
+                            symbolicVarsInline' eenv e
+                        Just (E.Sym _) -> return $ HS.singleton n
+                        Nothing -> return HS.empty
+symbolicVarsInline' eenv e = foldM (\hm e' -> HS.union hm <$> symbolicVarsInline' eenv e') HS.empty $ children e
+
+-- Rename bound variables in lambda functions in the same way each time,
+-- somewhat similar to De Bruijn indices but implemented slightly differently
+-- (no distance is ever needed here). This is solely for making solvers determine
+-- that two expressions containing lambda functions are equal quicker.
+renameLamVars :: ASTContainer m Expr => m -> m
+renameLamVars = modifyASTs renameLamVar
+
+renameLamVar :: Expr -> Expr
+renameLamVar e@(Lam lu (Id n t) e1) =
+    let idx = getMax $ getLamVarIdx e
+        new_id = freshLamId t idx
+        e2 = replaceVar n (Var new_id) e1
+    in Lam lu new_id e2
+renameLamVar e = e
+
+getLamVarIdx :: Expr -> Max Unique
+getLamVarIdx (Lam _ _ e) = Max $ getMax (getLamVarIdx e) + 1
+getLamVarIdx e = evalChildren getLamVarIdx e

@@ -28,14 +28,16 @@ module G2.Language.AST
     ) where
 
 import qualified G2.Data.UFMap as UF
-import G2.Language.Syntax
 import G2.Language.AlgDataTy
+import G2.Language.Syntax
 
 import Data.Hashable
 import qualified Data.HashMap.Lazy as HM
 import qualified Data.HashSet as HS
 import qualified Data.Map as M
+import qualified Data.Sequence as S
 import qualified Data.Text as T
+import qualified G2.Language.TyVarEnv as TV 
 
 -- | Describes data types that define an AST.
 class AST t where
@@ -50,10 +52,10 @@ class AST t where
 -- Typically, the passed higher order function will modify some subset
 -- of the constructors of the given type, and leave the rest unchanged.
 --
--- >>> let go e = case e of Var (Id _ t) -> SymGen t; _ -> e
+-- >>> let go e = case e of Var (Id _ t) -> SymGen SLog t; _ -> e
 -- >>> let n = Name "x" Nothing 0 Nothing
 -- >>> modify go (Lam TypeL (Id n TyLitInt) (App (Var $ Id n TyLitInt) (Var $ Id n TyLitFloat)))
--- Lam TypeL (Id (Name "x" Nothing 0 Nothing) TyLitInt) (App (SymGen TyLitInt) (SymGen TyLitFloat))
+-- Lam TypeL (Id (Name "x" Nothing 0 Nothing) TyLitInt) (App (SymGen SLog TyLitInt) (SymGen SLog TyLitFloat))
 modify :: AST t => (t -> t) -> t -> t
 modify f t = go t
     where
@@ -193,7 +195,7 @@ instance AST Expr where
     children (Type _) = []
     children (Tick _ e) = [e]
     children (NonDet es) = es
-    children (SymGen _) = []
+    children (SymGen _ _) = []
     children (Assume _ e e') = [e, e']
     children (Assert _ e e') = [e, e']
 
@@ -205,7 +207,7 @@ instance AST Expr where
         mapAlt :: (Expr -> Expr) -> [Alt] -> [Alt]
         mapAlt g alts = map (\(Alt ac e) -> Alt ac (g e)) alts
     modifyChildren f (Cast e c) = Cast (f e) c
-    modifyChildren f (Tick t e) = Tick t (f e)
+    modifyChildren f (Tick t e) = Tick (modifyContainedASTs f t) (f e)
     modifyChildren f (NonDet es) = NonDet (map f es)
     modifyChildren f (Assume is e e') = Assume (modifyContainedASTs f is) (f e) (f e')
     modifyChildren f (Assert is e e') = Assert (modifyContainedASTs f is) (f e) (f e')
@@ -228,7 +230,7 @@ instance AST Type where
 
 instance AST DataCon where
     children _ = []
-    modifyChildren _ (DataCon n ty) = DataCon n ty
+    modifyChildren _ (DataCon n ty u e) = DataCon n ty u e
 
 -- | Every AST is defined as an ASTContainer of itself. Generally, functions
 --   should be written using the ASTContainer typeclass.
@@ -250,7 +252,7 @@ instance ASTContainer Expr Type where
     containedASTs (Type t) = [t]
     containedASTs (Tick _ e) = containedASTs e
     containedASTs (NonDet es) = containedASTs es
-    containedASTs (SymGen t) = [t]
+    containedASTs (SymGen _ t) = [t]
     containedASTs (Assume is e e') = containedASTs is ++ containedASTs e ++ containedASTs e'
     containedASTs (Assert is e e') = containedASTs is ++ containedASTs e ++ containedASTs e'
     containedASTs _ = []
@@ -267,7 +269,7 @@ instance ASTContainer Expr Type where
     modifyContainedASTs f (Coercion c) = Coercion (modifyContainedASTs f c)
     modifyContainedASTs f (Tick t e) = Tick t (modifyContainedASTs f e)
     modifyContainedASTs f (NonDet es) = NonDet (modifyContainedASTs f es)
-    modifyContainedASTs f (SymGen t) = SymGen (f t)
+    modifyContainedASTs f (SymGen sl t) = SymGen sl (f t)
     modifyContainedASTs f (Assume is e e') = Assume (modifyContainedASTs f is) (modifyContainedASTs f e) (modifyContainedASTs f e')
     modifyContainedASTs f (Assert is e e') = 
         Assert (modifyContainedASTs f is) (modifyContainedASTs f e) (modifyContainedASTs f e')
@@ -308,8 +310,8 @@ instance ASTContainer DataCon Expr where
     modifyContainedASTs _ d = d
 
 instance ASTContainer DataCon Type where
-    containedASTs (DataCon _ t) = [t]
-    modifyContainedASTs f (DataCon n t) = DataCon n (f t)
+    containedASTs (DataCon _ t u e) = [t] ++ containedASTs u ++ containedASTs e
+    modifyContainedASTs f (DataCon n t u e) = DataCon n (f t) (modifyContainedASTs f u) (modifyContainedASTs f e)
 
 instance ASTContainer AltMatch Expr where
     containedASTs _ = []
@@ -339,6 +341,24 @@ instance ASTContainer Coercion Type where
     containedASTs (t :~ t') = [t, t']
     modifyContainedASTs f (t :~ t') = f t :~ f t'
 
+instance ASTContainer Tickish Expr where
+    containedASTs (Breakpoint _) = []
+    containedASTs (HpcTick _ _) = []
+    containedASTs (NamedLoc _) = []
+    containedASTs (FCTick fc) = containedASTs fc
+
+    modifyContainedASTs f (FCTick fc) = FCTick (modifyContainedASTs f fc)
+    modifyContainedASTs _ t = t
+
+instance ASTContainer Tickish Type where
+    containedASTs (Breakpoint _) = []
+    containedASTs (HpcTick _ _) = []
+    containedASTs (NamedLoc _) = []
+    containedASTs (FCTick fc) = containedASTs fc
+
+    modifyContainedASTs f (FCTick fc) = FCTick (modifyContainedASTs f fc)
+    modifyContainedASTs _ t = t
+
 instance ASTContainer FuncCall Expr where
     containedASTs (FuncCall { arguments = as, returns = r}) = as ++ [r]
     modifyContainedASTs f fc@(FuncCall { arguments = as, returns = r}) = 
@@ -364,29 +384,29 @@ instance ASTContainer RewriteRule Type where
            , ru_rhs = modifyContainedASTs f s
            }
 
--- instance (Foldable f, Functor f, ASTContainer c t) => ASTContainer (f c) t where
---     containedASTs = foldMap (containedASTs)
-
---     modifyContainedASTs f = fmap (modifyContainedASTs f)
-
 instance ASTContainer c t => ASTContainer [c] t where
-    containedASTs = foldMap (containedASTs)
+    containedASTs = foldMap containedASTs
+
+    modifyContainedASTs f = fmap (modifyContainedASTs f)
+
+instance ASTContainer c t => ASTContainer (S.Seq c) t where
+    containedASTs = foldMap containedASTs
 
     modifyContainedASTs f = fmap (modifyContainedASTs f)
 
 instance ASTContainer c t => ASTContainer (Maybe c) t where
-    containedASTs = foldMap (containedASTs)
+    containedASTs = foldMap containedASTs
 
     modifyContainedASTs f = fmap (modifyContainedASTs f)
 
 
 instance ASTContainer c t => ASTContainer (HM.HashMap k c) t where
-    containedASTs = foldMap (containedASTs)
+    containedASTs = foldMap containedASTs
 
     modifyContainedASTs f = fmap (modifyContainedASTs f)
 
 instance ASTContainer c t => ASTContainer (M.Map k c) t where
-    containedASTs = foldMap (containedASTs)
+    containedASTs = foldMap containedASTs
 
     modifyContainedASTs f = fmap (modifyContainedASTs f)
 
@@ -471,7 +491,6 @@ instance ASTContainer Int Type where
     containedASTs _ = []
     modifyContainedASTs _ t = t
 
-
 -- AlgDataTy
 instance ASTContainer AlgDataTy Expr where
     containedASTs _ = []
@@ -479,22 +498,41 @@ instance ASTContainer AlgDataTy Expr where
     modifyContainedASTs _ a = a
 
 instance ASTContainer AlgDataTy Type where
-    containedASTs (DataTyCon ns dcs) = containedASTs ns ++ containedASTs dcs
-    containedASTs (NewTyCon ns dcs r) = containedASTs ns ++ containedASTs dcs ++ containedASTs r
-    containedASTs (TypeSynonym _ st) = containedASTs st
+    containedASTs (DataTyCon ns dcs _ _) = containedASTs ns ++ containedASTs dcs
+    containedASTs (NewTyCon ns dcs r _ _) = containedASTs ns ++ containedASTs dcs ++ containedASTs r
+    containedASTs (TypeSynonym _ st _) = containedASTs st
 
-    modifyContainedASTs f (DataTyCon ns dcs) = DataTyCon (modifyContainedASTs f ns) (modifyContainedASTs f dcs)
-    modifyContainedASTs f (NewTyCon ns dcs rt) = NewTyCon (modifyContainedASTs f ns) (modifyContainedASTs f dcs) (modifyContainedASTs f rt)
-    modifyContainedASTs f (TypeSynonym is st) = TypeSynonym is (modifyContainedASTs f st)
+    modifyContainedASTs f (DataTyCon ns dcs adts to_s) = DataTyCon (modifyContainedASTs f ns) (modifyContainedASTs f dcs) adts to_s
+    modifyContainedASTs f (NewTyCon ns dcs rt adts to_s) = NewTyCon (modifyContainedASTs f ns) (modifyContainedASTs f dcs) (modifyContainedASTs f rt) adts to_s
+    modifyContainedASTs f (TypeSynonym is st adts) = TypeSynonym is (modifyContainedASTs f st) adts
 
 instance ASTContainer AlgDataTy DataCon where
-    containedASTs (DataTyCon _ dcs) = dcs
-    containedASTs (NewTyCon _ dcs _) = [dcs]
-    containedASTs (TypeSynonym _ _) = []
+    containedASTs (DataTyCon _ dcs _ _) = dcs
+    containedASTs (NewTyCon _ dcs _ _ _) = [dcs]
+    containedASTs (TypeSynonym _ _ _) = []
 
-    modifyContainedASTs f (DataTyCon ns dcs) = DataTyCon ns (modifyContainedASTs f dcs)
-    modifyContainedASTs f (NewTyCon ns dc rt) = NewTyCon ns (modifyContainedASTs f dc) rt
-    modifyContainedASTs _ st@(TypeSynonym _ _) = st
+    modifyContainedASTs f (DataTyCon ns dcs adts to_s) = DataTyCon ns (modifyContainedASTs f dcs) adts to_s
+    modifyContainedASTs f (NewTyCon ns dc rt adts to_s) = NewTyCon ns (modifyContainedASTs f dc) rt adts to_s
+    modifyContainedASTs _ st@(TypeSynonym _ _ _) = st
+
+instance ASTContainer TV.TyConcOrSym Type where
+    containedASTs (TV.TyConc t) = [t]
+    containedASTs (TV.TySym (Id _ t)) = [t]
+    
+    modifyContainedASTs f (TV.TyConc t) = TV.TyConc (f t)
+    modifyContainedASTs f (TV.TySym (Id n t)) = TV.TySym (Id n (f t))
+
+instance ASTContainer TV.TyVarEnv Type where
+    containedASTs = containedASTs . TV.toList
+    
+    modifyContainedASTs f c = TV.fromListConcOrSym (modifyContainedASTs f (TV.toListConcOrSym c) )
+
+instance ASTContainer TV.TyVarEnv Expr where
+    containedASTs _ = []
+    
+    modifyContainedASTs _ = id
+
+
 
 instance (ASTContainer k t, ASTContainer v t, Eq k, Hashable k) => ASTContainer (UF.UFMap k v) t where
     containedASTs = containedASTs . UF.toList

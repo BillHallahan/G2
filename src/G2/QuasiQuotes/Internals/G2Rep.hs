@@ -69,28 +69,23 @@ derivingG2Rep' ty = do
 #endif
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,0,2,0)
-genG2Rep :: TH.Name -> [TyVarBndr ()] -> [Con] -> Q Dec
+genG2Rep :: TH.Name -> [TyVarBndr a] -> [Con] -> Q Dec
+genG2RepClause :: TH.Name -> [TyVarBndr a] -> Con -> Q Clause
+genG2RepClause' :: TH.Name -> [TyVarBndr a] -> TH.Name -> [StrictType] -> Q Clause
 #else
 genG2Rep :: TH.Name -> [TyVarBndr] -> [Con] -> Q Dec
+genG2RepClause :: TH.Name -> [TyVarBndr] -> Con -> Q Clause
+genG2RepClause' :: TH.Name -> [TyVarBndr] -> TH.Name -> [StrictType] -> Q Clause
 #endif
+
 genG2Rep tyConName tvs cs = funD 'g2Rep (map (genG2RepClause tyConName tvs) cs)
 
-#if MIN_VERSION_GLASGOW_HASKELL(9,0,2,0)
-genG2RepClause :: TH.Name -> [TyVarBndr ()] -> Con -> Q Clause
-#else
-genG2RepClause :: TH.Name -> [TyVarBndr] -> Con -> Q Clause
-#endif
 genG2RepClause tyConName tvs (NormalC name fieldTypes) =
     genG2RepClause' tyConName tvs name fieldTypes
 genG2RepClause tyConName tvs (InfixC st1 n st2) =
     genG2RepClause' tyConName tvs n [st1, st2]
 genG2RepClause _ _ con = error $ "genG2RepClause: Unhandled case." ++ show con 
 
-#if MIN_VERSION_GLASGOW_HASKELL(9,0,2,0)
-genG2RepClause' :: TH.Name -> [TyVarBndr ()] -> TH.Name -> [StrictType] -> Q Clause
-#else
-genG2RepClause' :: TH.Name -> [TyVarBndr] -> TH.Name -> [StrictType] -> Q Clause
-#endif
 genG2RepClause' tyConName tvs dcNme fieldTypes = do
     tenv <- newName "tenv_rep"
     cleaned <- newName "cleaned"
@@ -146,17 +141,18 @@ qqDataConLookupFallBack tyv_n arg_n qqtn qqdc type_nm_qqm dc_nm_qqm tenv
             i = Id n TYPE
 
             t = mkTyFun $ replicate (arg_n + 1) (TyCon n TYPE)
-            t' = foldr TyForAll t (replicate tyv_n i)
+            ty_forall_ids = replicate tyv_n i
+            t' = foldr TyForAll t ty_forall_ids
         in
-        DataCon (qqNameToName0 qqdc) t'
+        DataCon (qqNameToName0 qqdc) t' ty_forall_ids []
 
 newField :: TH.Name -> TH.Name -> (TH.Name, StrictType) -> Q Exp
 newField _ _ (x, (_, ConT n))
     | nameBase n == "Int#" = [|Lit . LitInt . toInteger $ $(conE 'I# `appE` varE x)|]
 newField _ _ (x, (_, ConT n))
-    | nameBase n == "Float#" = [|Lit . LitFloat . toRational $ $(conE 'F# `appE` varE x)|]
+    | nameBase n == "Float#" = [|Lit . LitFloat $ $(conE 'F# `appE` varE x)|]
 newField _ _ (x, (_, ConT n))
-    | nameBase n == "Double#" = [|Lit . LitDouble . toRational $ $(conE 'D# `appE` varE x)|]
+    | nameBase n == "Double#" = [|Lit . LitDouble $ $(conE 'D# `appE` varE x)|]
 newField _ _ (x, (_, ConT n))
     | nameBase n == "Char#" = [|Lit . LitChar $ $(conE 'C# `appE` varE x)|]
 newField tenv cleaned (x, _) = do
@@ -178,7 +174,7 @@ genG2UnRepClause' tyVarNum dcNme fieldTypes = do
 
     fieldNames <- replicateM (length fieldTypes) (newName "x")
     g2DCName <- newName "g2_dc"
-    let guardPat1 = listP $ [p|Data (DataCon (G2.Name $(varP g2DCName) _ _ _) _)|]:replicate tyVarNum wildP ++ map varP fieldNames
+    let guardPat1 = listP $ [p|Data (DataCon (G2.Name $(varP g2DCName) _ _ _) _ _ _)|]:replicate tyVarNum wildP ++ map varP fieldNames
         guardPat2 = [|T.unpack $(varE g2DCName) ==  $(litE . stringL $ nameBase dcNme) |]
     
     guardPat <- patG [bindS guardPat1 (varE 'unApp `appE` varE expr), noBindS guardPat2]
@@ -267,15 +263,11 @@ intPrimFromLit (Lit (LitInt x)) =
 intPrimFromLit e = error $ "intPrimFromLit: Unhandled Expr" ++ show e
 
 floatPrimFromLit :: G2.Expr -> Float#
-floatPrimFromLit (Lit (LitFloat x)) =
-    case fromRational x of
-        F# x' -> x'
+floatPrimFromLit (Lit (LitFloat (F# x))) = x
 floatPrimFromLit _ = error "floatPrimFromLit: Unhandled Expr"
 
 doublePrimFromLit :: G2.Expr -> Double#
-doublePrimFromLit (Lit (LitDouble x)) =
-    case fromRational x of
-        D# x' -> x'
+doublePrimFromLit (Lit (LitDouble (D# x))) = x
 doublePrimFromLit _ = error "intPrimFromLit: Unhandled Expr"
 
 charPrimFromLit :: G2.Expr -> Char#

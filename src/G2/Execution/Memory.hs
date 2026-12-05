@@ -9,20 +9,19 @@ module G2.Execution.Memory
   , markAndSweepPreserving
   ) where
 
+import G2.Language.KnownValues
 import G2.Language.Syntax
 import G2.Language.Support
 import G2.Language.Naming
 import qualified G2.Language.ExprEnv as E
+import G2.Language.TypeClasses as TC
 import G2.Language.Typing
 
 import Data.Foldable
 import Data.List
 import qualified Data.HashSet as HS
 import qualified Data.HashMap.Lazy as HM
-import qualified Data.Map as M
-
 import qualified Data.Sequence as S
-import Data.Semigroup
 
 type PreservingFunc = forall t . State t -> Bindings -> HS.HashSet Name -> HS.HashSet Name
 
@@ -44,42 +43,45 @@ instance Monoid MemConfig where
 emptyMemConfig :: MemConfig
 emptyMemConfig = MemConfig { search_names = [], pres_func = \_ _ a -> a }
 
-markAndSweep :: State t -> Bindings -> (State t, Bindings)
+markAndSweep :: State t -> Bindings -> State t
 markAndSweep s = markAndSweepPreserving emptyMemConfig s
 
 addSearchNames :: [Name] -> MemConfig -> MemConfig
 addSearchNames ns mc@(MemConfig { search_names = ns' }) = mc { search_names = ns ++ ns' }
 addSearchNames _ PreserveAllMC = PreserveAllMC
 
-markAndSweepIgnoringKnownValues :: State t -> Bindings -> (State t, Bindings)
+markAndSweepIgnoringKnownValues :: State t -> Bindings -> State t
 markAndSweepIgnoringKnownValues = markAndSweepPreserving' emptyMemConfig
 
-markAndSweepPreserving :: MemConfig -> State t -> Bindings -> (State t, Bindings)
+markAndSweepPreserving :: MemConfig -> State t -> Bindings -> State t
 markAndSweepPreserving mc s =
-    markAndSweepPreserving' (toList (names (known_values s)) `addSearchNames` mc) s
+    markAndSweepPreserving' (toList (names ((known_values s) { smtStringFuncs = HS.empty })) `addSearchNames` mc) s
 
-markAndSweepPreserving' :: MemConfig -> State t -> Bindings -> (State t, Bindings)
-markAndSweepPreserving' PreserveAllMC s b = (s, b)
+markAndSweepPreserving' :: MemConfig -> State t -> Bindings -> State t
+markAndSweepPreserving' PreserveAllMC s _ = s
 markAndSweepPreserving' mc (state@State { expr_env = eenv
                                         , type_env = tenv
+                                        , type_classes = tc
+                                        , families = fams
                                         , curr_expr = cexpr
                                         , path_conds = pc
                                         , exec_stack = es
-                                        }) (bindings@Bindings { deepseq_walkers = dsw
-                                                              , higher_order_inst = inst }) = -- error $ show $ length $ take 20 $ PC.toList path_conds
-                               (state', bindings')
+                                        , tyvar_env = tvnv
+                                        }) (bindings@Bindings { higher_order_inst = inst }) = -- error $ show $ length $ take 20 $ PC.toList path_conds
+                               state'
   where
     state' = state { expr_env = eenv'
                    , type_env = tenv'
+                   , type_classes = tc'
+                   , families = fams'
                    }
-    bindings' = bindings { deepseq_walkers = dsw'}
 
-    active = activeNames tenv (E.redirsToExprs eenv) HS.empty $ names cexpr <>
-                                                                names es <>
-                                                                names pc <>
-                                                                names (E.symbolicIds eenv) <>
-                                                                S.fromList higher_ord_rel <>
-                                                                S.fromList (search_names mc)
+    active = activeNames tenv eenv HS.empty $ names cexpr <>
+                                                    names es <>
+                                                    names pc <>
+                                                    names (E.symbolicIds eenv) <>
+                                                    S.fromList higher_ord_rel <>
+                                                    S.fromList (search_names mc)
 
     active' = HS.union (pres_func mc state bindings active) active
 
@@ -88,27 +90,11 @@ markAndSweepPreserving' mc (state@State { expr_env = eenv
 
     eenv' = E.filterWithKey (\n _ -> isActive n) eenv
     tenv' = HM.filterWithKey (\n _ -> isActive n) tenv
-
-    dsw' = M.filterWithKey (\n _ -> isActive n) dsw
+    tc' = TC.filterWithKey (\n _ -> isActive n) tc
+    fams' = HM.filterWithKey (\n _ -> isActive n) fams
 
     higher_ord_eenv = E.filterWithKey (\n _ -> n `HS.member` inst) eenv
-    higher_ord = nubBy (.::.) $ argTypesTEnv tenv ++ E.higherOrderExprs higher_ord_eenv
-    higher_ord_rel = E.keys $ E.filter (\e -> any (e .::) higher_ord) higher_ord_eenv
+    higher_ord = nubBy (.::.) $ argTypesTEnv tenv ++ E.higherOrderExprs tvnv higher_ord_eenv
+    higher_ord_rel = E.keys $ E.filter (\e -> any (typeOf tvnv e .::) higher_ord) higher_ord_eenv
 
-activeNames :: TypeEnv -> ExprEnv -> HS.HashSet Name -> S.Seq Name -> HS.HashSet Name
-activeNames tenv eenv explored nss
-    | n S.:< ns <- S.viewl nss =
-        let
-            explored' = HS.insert n explored
-            tenv_hits = case HM.lookup n tenv of
-                Nothing -> S.empty
-                Just r -> names r
-            eenv_hits = case E.lookup n eenv of
-                Nothing -> S.empty
-                Just r -> names r
-            ns' = tenv_hits <> eenv_hits <> ns
-        in
-        if HS.member n explored
-          then activeNames tenv eenv explored ns
-          else activeNames tenv eenv explored' ns'
-    | otherwise = explored
+    

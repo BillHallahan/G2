@@ -1,5 +1,6 @@
 {-# LANGUAGE MultiWayIf #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE FlexibleContexts #-}
 
 module G2.Equiv.Verifier
     ( verifyLoop
@@ -14,6 +15,7 @@ import G2.Interface
 
 import qualified Control.Monad.State.Lazy as CM
 
+import G2.Language.Approximation
 import qualified G2.Language.ExprEnv as E
 import qualified G2.Language.CallGraph as G
 import qualified G2.Language.Typing as T
@@ -21,7 +23,6 @@ import qualified G2.Language.Typing as T
 import Data.Maybe
 import Data.List
 import qualified Data.Text as DT
-import qualified Data.Text.IO as DT
 
 import qualified Data.HashSet as HS
 import qualified G2.Solver as S
@@ -34,12 +35,11 @@ import G2.Equiv.G2Calls
 import G2.Equiv.Tactics
 import G2.Equiv.Generalize
 import G2.Equiv.Summary
+import G2.Equiv.Uninterpreted 
 
-import qualified Data.Map as M
 import G2.Execution.Memory
 import Data.Monoid (Any (..))
 
-import qualified G2.Language.Stack as Stck
 import Control.Monad
 
 import G2.Lib.Printers
@@ -58,15 +58,15 @@ statePairReadyForSolver (s1, s2) =
       CurrExpr _ e1 = curr_expr s1
       CurrExpr _ e2 = curr_expr s2
   in
-  exprReadyForSolver h1 e1 && exprReadyForSolver h2 e2
+  exprReadyForSolver (tyvar_env s1) h1 e1 && exprReadyForSolver (tyvar_env s2) h2 e2
 
-exprReadyForSolver :: ExprEnv -> Expr -> Bool
-exprReadyForSolver h (Tick _ e) = exprReadyForSolver h e
-exprReadyForSolver h (Var i) = E.isSymbolic (idName i) h && T.isPrimType (typeOf i)
-exprReadyForSolver h (App f a) = exprReadyForSolver h f && exprReadyForSolver h a
-exprReadyForSolver _ (Prim _ _) = True
-exprReadyForSolver _ (Lit _) = True
-exprReadyForSolver _ _ = False
+exprReadyForSolver :: TyVarEnv -> ExprEnv -> Expr -> Bool
+exprReadyForSolver tv h (Tick _ e) = exprReadyForSolver tv h e
+exprReadyForSolver tv h (Var i) = E.isSymbolic (idName i) h && T.isPrimType (typeOf tv i)
+exprReadyForSolver tv h (App f a) = exprReadyForSolver tv h f && exprReadyForSolver tv h a
+exprReadyForSolver _ _ (Prim _ _) = True
+exprReadyForSolver _ _ (Lit _) = True
+exprReadyForSolver _ _ _ = False
 
 -- don't log when the base folder name is empty
 logStatesFolder :: String -> LogMode -> LogMode
@@ -87,25 +87,25 @@ runSymExec :: S.Solver solver =>
               CM.StateT (Bindings, Int) IO [(StateET, StateET)]
 runSymExec solver config nc@(NC { sync = sy }) ns s1 s2 = do
   (bindings, k) <- CM.get
-  let nc' = nc { log_states = logStatesFolder ("a" ++ show k) (log_states nc) }
+  let config' = config { logStates = logStatesFolder ("a" ++ show k) (log_states nc) }
       t1 = (track s1) { folder_name = logStatesET ("a" ++ show k) (log_states nc) }
       CurrExpr r1 e1 = curr_expr s1
       e1' = addStackTickIfNeeded ns (expr_env s1) e1
       s1' = s1 { track = t1, curr_expr = CurrExpr r1 e1' }
   --CM.liftIO $ putStrLn $ (folder_name $ track s1) ++ " becomes " ++ (folder_name t1)
-  (er1, bindings') <- CM.lift $ runG2ForNebula solver s1' (expr_env s2) (track s2) config nc' bindings
+  (er1, _, bindings') <- CM.lift $ runG2ForNebula solver s1' (expr_env s2) (track s2) config' nc bindings
   CM.put (bindings', k + 1)
   let final_s1 = map final_state er1
   pairs <- mapM (\s1_ -> do
                     (b_, k_) <- CM.get
                     let s2_ = transferInfo sy s1_ (snd $ syncSymbolic s1_ s2)
-                    let nc'' = nc { log_states = logStatesFolder ("b" ++ show k_) (log_states nc) }
+                    let config'' = config { logStates = logStatesFolder ("b" ++ show k_) (log_states nc) }
                         t2 = (track s2_) { folder_name = logStatesET ("b" ++ show k_) (log_states nc) }
                         CurrExpr r2 e2 = curr_expr s2_
                         e2' = addStackTickIfNeeded ns (expr_env s2) e2
                         s2' = s2_ { track = t2, curr_expr = CurrExpr r2 e2' }
                     --CM.liftIO $ putStrLn $ (folder_name $ track s2_) ++ " becomes " ++ (folder_name t2)
-                    (er2, b_') <- CM.lift $ runG2ForNebula solver s2' (expr_env s1_) (track s1_) config nc'' b_
+                    (er2, _, b_') <- CM.lift $ runG2ForNebula solver s2' (expr_env s1_) (track s1_) config'' nc b_
                     CM.put (b_', k_ + 1)
                     return $ map (\er2_ -> 
                                     let
@@ -144,19 +144,6 @@ transferTrackerInfo s1 s2 =
       --, opp_env = expr_env s1
       }
   in s2 { track = t2' }
-
-frameWrap :: Frame -> Expr -> Expr
-frameWrap (CaseFrame i t alts) e = Case e i t alts
-frameWrap (ApplyFrame e') e = App e e'
-frameWrap (UpdateFrame _) e = e
-frameWrap (CastFrame co) e = Cast e co
-frameWrap _ _ = error "unsupported frame"
-
-stackWrap :: Stck.Stack Frame -> Expr -> Expr
-stackWrap sk e =
-  case Stck.pop sk of
-    Nothing -> e
-    Just (fr, sk') -> stackWrap sk' $ frameWrap fr e
 
 loc_name :: Name
 loc_name = Name (DT.pack "STACK") Nothing 0 Nothing
@@ -231,14 +218,7 @@ wrapAllRecursion cg h n e =
 
 -- stack tick not added here anymore
 prepareState :: StateET -> StateET
-prepareState s =
-  let e = getExpr s
-  in s {
-    curr_expr = CurrExpr Evaluate $ stackWrap (exec_stack s) $ e
-  , num_steps = 0
-  , rules = []
-  , exec_stack = Stck.empty
-  }
+prepareState s = (stateAdjStack s) { num_steps = 0, rules = [] }
 
 -- "stamps" for Case statements enforce induction validity
 stampName :: Int -> Int -> Name
@@ -258,7 +238,7 @@ insertStamps x k (Case e i t a) =
         _ -> let sn = stampName x k
                  a1' = Alt am1 (Tick (NamedLoc sn) a1)
              in Case (insertStamps (x + 1) k e) i t (a1':as)
-    _ -> error "Empty Alt List"
+    _ -> Case (insertStamps (x + 1) k e) i t a
 insertStamps _ _ e = e
 
 addStamps :: Int -> StateET -> StateET
@@ -711,10 +691,9 @@ startingState et ns s =
     }
   in newStateH s'
 
-cleanState :: State t -> Bindings -> (State t, Bindings)
+cleanState :: State t -> Bindings -> State t
 cleanState state bindings =
-  let sym_config = addSearchNames (input_names bindings)
-                   $ addSearchNames (M.keys $ deepseq_walkers bindings) emptyMemConfig
+  let sym_config = addSearchNames (input_names bindings) emptyMemConfig
   in markAndSweepPreserving sym_config state bindings
 
 -- If the Marker list is reversed from how it was when it was fetched, then
@@ -739,12 +718,13 @@ writeCX (_:ms) pg ns sym_ids init_pair =
 -- the main expression pair hits a counterexample, that counterexample
 -- will be the final counterexample in the Marker list (alternatively, the
 -- first counterexample in the reversed list that this takes as input).
--- Lemma  counterexamples appear in the same list and are not distinguished
+-- Lemma counterexamples appear in the same list and are not distinguished
 -- in any special way, but, in each loop iteration, lemma execution happens
 -- before execution on the main expression pair.  If the main execution
 -- hits a counterexample, the iteration when it happens will be the final
 -- loop iteration, so we have an indirect guarantee that the counterexample
 -- covered here will not be one from a lemma.
+{-
 reducedGuide :: [Marker] -> PrettyGuide
 reducedGuide [] = error "No Counterexample"
 reducedGuide ((Marker _ m):ms) = case m of
@@ -753,8 +733,40 @@ reducedGuide ((Marker _ m):ms) = case m of
   CycleFound _ -> mkPrettyGuide m
   _ -> reducedGuide ms
 reducedGuide (_:ms) = reducedGuide ms
+-}
 
-checkRule :: Config
+getMarkerCX :: [Marker] -> [Marker]
+getMarkerCX [] = []
+getMarkerCX (mk@(Marker _ m):ms) =
+  if isFromLemma mk
+  then getMarkerCX ms
+  else case m of
+    NotEquivalent _ -> [mk]
+    SolverFail _ -> [mk]
+    CycleFound _ -> [mk]
+    _ -> getMarkerCX ms
+getMarkerCX (_:ms) = getMarkerCX ms
+
+putStrLnIfNonEmpty :: String -> IO ()
+putStrLnIfNonEmpty "" = return ()
+putStrLnIfNonEmpty s = putStrLn s
+
+isUnresolved :: Marker -> Bool
+isUnresolved (Marker _ (Unresolved _)) = True
+isUnresolved _ = False
+
+-- all lemma filtering should happen here
+-- earliest state is at the back
+isFromLemma :: Marker -> Bool
+isFromLemma (LMarker _) = True
+isFromLemma (Marker (sh1, sh2) _) =
+  case (reverse $ history sh1, reverse $ history sh2) of
+    (s1:_, s2:_) -> let f1 = folder_name $ track s1
+                        f2 = folder_name $ track s2
+                    in f1 /= "" || f2 /= ""
+    _ -> False
+
+checkRule :: (ASTContainer t Type, ASTContainer t Expr) => Config
           -> NebulaConfig
           -> State t
           -> Bindings
@@ -762,9 +774,15 @@ checkRule :: Config
           -> RewriteRule
           -> IO (S.Result () () ())
 checkRule config nc init_state bindings total rule = do
-  let (rewrite_state_l, bindings') = initWithLHS init_state bindings $ rule
-      (rewrite_state_r, bindings'') = initWithRHS init_state bindings' $ rule
-      sym_ids = ru_bndrs rule
+  let (rule' ,mod_state@(State { expr_env = ee }), te_ng) = addFreeTypes rule init_state (name_gen bindings)
+      (mod_state', ng') = if symbolic_unmapped nc 
+                              then  
+                                ( mod_state { expr_env = addFreeVarsAsSymbolic ee }
+                                , te_ng)
+                              else (init_state, name_gen bindings)
+      (rewrite_state_l, bindings') = initWithLHS mod_state' (bindings { name_gen = ng' }) $ rule'
+      (rewrite_state_r, bindings'') = initWithRHS mod_state' bindings' $ rule'
+      sym_ids = ru_bndrs rule' 
       total_names = filter (includedName total) (map idName sym_ids)
       total_hs = foldr HS.insert HS.empty total_names
       EquivTracker et m _ _ _ _ = emptyEquivTracker
@@ -775,29 +793,30 @@ checkRule config nc init_state bindings total rule = do
       -- no need for two separate name sets
       ns = HS.filter (\n -> not (E.isSymbolic n $ expr_env rewrite_state_l)) $ HS.union ns_l ns_r
       e_l = getExpr rewrite_state_l
-      (rewrite_state_l',_) = cleanState (rewrite_state_l { curr_expr = CurrExpr Evaluate e_l }) bindings
+      rewrite_state_l' = cleanState (rewrite_state_l { curr_expr = CurrExpr Evaluate e_l }) bindings
       e_r = getExpr rewrite_state_r
-      (rewrite_state_r',_) = cleanState (rewrite_state_r { curr_expr = CurrExpr Evaluate e_r }) bindings
+      rewrite_state_r' = cleanState (rewrite_state_r { curr_expr = CurrExpr Evaluate e_r }) bindings
       
       rewrite_state_l'' = startingState start_equiv_tracker ns rewrite_state_l'
       rewrite_state_r'' = startingState start_equiv_tracker ns rewrite_state_r'
-
+      
   S.SomeSolver solver <- initSolver config
   putStrLn $ "***\n" ++ (show $ ru_name rule) ++ "\n***"
-  DT.putStrLn $ printHaskellDirty e_l
-  DT.putStrLn $ printHaskellDirty e_r
-  DT.putStrLn $ printHaskellDirty $ getExpr $ latest rewrite_state_l''
-  DT.putStrLn $ printHaskellDirty $ getExpr $ latest rewrite_state_r''
   (res, w) <- W.runWriterT $ verifyLoop solver (num_lemmas nc) ns
              emptyLemmas
              [(rewrite_state_l'', rewrite_state_r'')]
              bindings'' config nc sym_ids 0 (limit nc)
+  let w' = if only_unresolved $ print_summary nc
+           then filter isUnresolved w
+           else if have_lemma_details $ print_summary nc
+           then w
+           else filter (not . isFromLemma) w
   let pg = if have_summary $ print_summary nc
-           then mkPrettyGuide w
-           else reducedGuide (reverse w)
+           then mkPrettyGuide $ (getMarkerCX $ reverse w) ++ w'
+           else mkPrettyGuide $ getMarkerCX $ reverse w
   if have_summary $ print_summary nc then do
     putStrLn "--- SUMMARY ---"
-    _ <- mapM (putStrLn . (summarize (print_summary nc) pg ns sym_ids)) w
+    _ <- mapM (putStrLnIfNonEmpty . (summarize (print_summary nc) pg ns sym_ids)) w'
     putStrLn "--- END OF SUMMARY ---"
   else return ()
   case res of

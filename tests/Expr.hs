@@ -4,6 +4,7 @@ module Expr (exprTests) where
 
 import G2.Language
 import qualified G2.Language.ExprEnv as E
+import qualified G2.Language.TyVarEnv as TV 
 
 import Test.Tasty
 import Test.Tasty.HUnit
@@ -15,12 +16,12 @@ exprTests =
     , testCase "Eta Expand To" $ assertBool "Eta Expand To failed" etaExpandTo2
     , testCase "Eta Expand To" $ assertBool "Eta Expand To failed" etaExpandTo3
     , testCase "Eta Expand To" $ assertBool "Eta Expand To failed" etaExpandTo4
-    , testCase "Eta Expand To" $ assertBool "Eta Expand To failed" etaExpandToOverSat1 ]
+    , testCase "Eta Expand To" $ assertBool "Eta Expand To failed" etaExpandToOverSat1  ]
 
 etaExpandTo1 :: Bool
 etaExpandTo1 =
     let
-        (e, _) = etaExpandTo eenv (mkNameGen ()) 1 idF
+        (e, _) = etaExpandTo TV.empty eenv (mkNameGen ()) 1 idF
     in
     case e of
         (Lam TermL i (App _ (Var i'))) -> i == i'
@@ -29,7 +30,7 @@ etaExpandTo1 =
 etaExpandTo2 :: Bool
 etaExpandTo2 =
     let
-        (e, _) = etaExpandTo eenv (mkNameGen ()) 1 (Var (Id undefinedN (TyFun int int)))
+        (e, _) = etaExpandTo TV.empty eenv (mkNameGen ()) 1 (Var (Id undefinedN (TyFun int int)))
     in
     case e of
         Var (Id n (TyFun _ _)) -> n == undefinedN
@@ -38,7 +39,7 @@ etaExpandTo2 =
 etaExpandTo3 :: Bool
 etaExpandTo3 =
     let
-        (e, _) = etaExpandTo eenv (mkNameGen ()) 1
+        (e, _) = etaExpandTo TV.empty eenv (mkNameGen ()) 1
                 (Let [(fId, (Var (Id idN (TyFun int int))))] (Var fId))
     in
     case e of
@@ -48,7 +49,7 @@ etaExpandTo3 =
 etaExpandTo4 :: Bool
 etaExpandTo4 =
     let
-        (e, _) = etaExpandTo eenv (mkNameGen ()) 1
+        (e, _) = etaExpandTo TV.empty eenv (mkNameGen ()) 1
                 (Let [(fId, (Var (Id undefinedN (TyFun int int))))] (Var fId))
     in
     case e of
@@ -58,7 +59,7 @@ etaExpandTo4 =
 etaExpandToOverSat1 :: Bool
 etaExpandToOverSat1 =
     let
-        (e, _) = etaExpandTo eenv (mkNameGen ()) 3 idF
+        (e, _) = etaExpandTo TV.empty eenv (mkNameGen ()) 3 idF
     in
     case e of
         (Lam TermL i (App _ (Var i'))) -> i == i'
@@ -66,7 +67,7 @@ etaExpandToOverSat1 =
 
 -- DataCons
 intD :: DataCon
-intD = DataCon (Name "Int" Nothing 0 Nothing) int
+intD = DataCon (Name "Int" Nothing 0 Nothing) int [] []
 
 -- Types
 int :: Type

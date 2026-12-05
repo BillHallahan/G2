@@ -18,7 +18,7 @@ module G2.Language.TypeClasses.TypeClasses ( TypeClasses
                                            , tcDicts
                                            , typeClassInst
                                            , satisfyingTCTypes
-                                           , satisfyingTC
+                                           , filterWithKey
                                            , toMap) where
 
 import G2.Language.AST
@@ -28,33 +28,34 @@ import G2.Language.Syntax
 import G2.Language.Typing
 
 import Data.Coerce
-import Data.Data (Data, Typeable)
+import Data.Data (Data)
 import Data.Hashable
 import Data.List
 import qualified Data.HashMap.Lazy as M
 import Data.Maybe
-import Data.Monoid ((<>))
 import qualified Data.Sequence as S
+import qualified Data.Foldable as F
+import qualified G2.Language.TyVarEnv as TV
 import GHC.Generics (Generic)
 
 data Class = Class { insts :: [(Type, Id)], typ_ids :: [Id], superclasses :: [(Type, Id)]}
-                deriving (Show, Eq, Read, Typeable, Data, Generic)
+                deriving (Show, Eq, Read, Data, Generic)
 
 instance Hashable Class
 
 type TCType = M.HashMap Name Class
 newtype TypeClasses = TypeClasses TCType
-                      deriving (Show, Eq, Read, Typeable, Data, Generic)
+                      deriving (Show, Eq, Read, Data, Generic)
 
 instance Hashable TypeClasses
 
-initTypeClasses :: [(Name, Id, [Id], [(Type, Id)])] -> TypeClasses
-initTypeClasses nsi =
+initTypeClasses :: TV.TyVarEnv -> [(Name, Id, [Id], [(Type, Id)])] -> TypeClasses
+initTypeClasses tv nsi =
     let
         ns = map (\(n, _, i, sc) -> (n, i, sc)) nsi
         nsi' = filter (not . null . insts . snd)
              $ map (\(n, i, sc) -> 
-                (n, Class { insts = mapMaybe (nameIdToTypeId n) nsi
+                (n, Class { insts = nub $ mapMaybe (nameIdToTypeId tv n) nsi
                           , typ_ids = i
                           , superclasses = sc } )) ns
     in
@@ -66,10 +67,10 @@ insertClass n c (TypeClasses tc) = TypeClasses (M.insert n c tc)
 unionTypeClasses :: TypeClasses -> TypeClasses -> TypeClasses
 unionTypeClasses (TypeClasses tc) (TypeClasses tc') = TypeClasses (M.union tc tc')
 
-nameIdToTypeId :: Name -> (Name, Id, [Id], [(Type, Id)]) -> Maybe (Type, Id)
-nameIdToTypeId nm (n, i, _, _) =
+nameIdToTypeId :: TV.TyVarEnv -> Name -> (Name, Id, [Id], [(Type, Id)]) -> Maybe (Type, Id)
+nameIdToTypeId tv nm (n, i, _, _) =
     let
-        t = affectedType $ returnType i
+        t = affectedType $ returnType (typeOf tv i)
     in
     if n == nm then fmap (, i) t else Nothing
 
@@ -95,23 +96,23 @@ lookupTCDict :: TypeClasses
              -> Maybe Id
 lookupTCDict tc n t =
     case fmap insts $ M.lookup n (toMap tc) of
-        Just c -> fmap snd $ find (\(t', _) -> PresType t .:: t') c
+        Just c -> fmap snd $ find (\(t', _) -> t .:: t') c
         Nothing -> Nothing
 
 -- | Given a typeclass `Name`, gives an association list of
 -- `Type`s that have instances of that typeclass, and the
 -- typeclass dictionaries.
 lookupTCDicts :: Name -> TypeClasses -> Maybe [(Type, Id)]
-lookupTCDicts n = fmap insts . M.lookup n . coerce
+lookupTCDicts n = fmap insts . M.lookup n . coerce 
 
 lookupTCClass :: Name -> TypeClasses -> Maybe Class
 lookupTCClass n = M.lookup n . coerce
 
-tcWithNameMap :: Name -> [Id] -> M.HashMap Name Id
-tcWithNameMap n =
+tcWithNameMap :: TV.TyVarEnv -> Name -> [Id] -> M.HashMap Name Id
+tcWithNameMap tv n =
     M.fromList
-        . map (\i -> (forType $ typeOf i, i))
-        . filter (isTC . typeOf)
+        . map (\i -> (forType $ typeOf tv i, i))
+        . filter (isTC . typeOf tv)
     where
         forType :: Type -> Name
         forType (TyApp _ (TyVar (Id n' _))) = n'
@@ -139,32 +140,50 @@ typeClassInst tc m tcn t
     , ts <- tyAppArgs t
     , tcs <- map (typeClassInst tc m tcn) ts
     , all isJust tcs =
-        case lookupTCDict tc tcn tca of
-            Just i -> Just (foldl' App (Var i) $ map Type ts ++ map fromJust tcs)
+        case lookupTCDictCenter tc tcn tca of
+            Just i -> Just (F.foldl' App (Var i) $ map Type ts ++ map fromJust tcs)
             Nothing -> Nothing
     | (TyVar (Id n _)) <- tyAppCenter t
     , ts <- tyAppArgs t
     , tcs <- map (typeClassInst tc m tcn) ts
     , all (isJust) tcs =
         case M.lookup n m of
-            Just i -> Just (foldl' App (Var i) $ map Type ts ++ map fromJust tcs)
+            Just i -> Just (F.foldl' App (Var i) $ map Type ts ++ map fromJust tcs)
             Nothing -> Nothing
 typeClassInst _ _ _ _ = Nothing
 
--- satisfyingTCTypes
--- Finds types/dict pairs that satisfy the given TC requirements for the given polymorphic argument
--- returns a list of acceptable types
-satisfyingTCTypes :: KnownValues -> TypeClasses -> Id -> [Type] -> [Type]
+-- | Returns the dictionary for the given typeclass and Type,
+-- if one exists.
+lookupTCDictCenter :: TypeClasses
+                   -> Name -- ^ `Name` of the typeclass to look for
+                   -> Type -- ^ The `Type` you want a dictionary for
+                   -> Maybe Id
+lookupTCDictCenter tc n t =
+    case fmap insts $ M.lookup n (toMap tc) of
+        Just c -> fmap snd $ find (\(t', _) -> t .:: tyAppCenter t') c
+        Nothing -> Nothing
+
+-- | Finds `Type`s that satisfy the given typeclass requirements for the given polymorphic argument.
+-- Returns "Int" by default if there are no typeclass requirements.
+satisfyingTCTypes :: KnownValues
+                  -> TypeClasses
+                  -> Id -- ^ The type variable to look for possible instantiations of 
+                  -> [Type] -- ^ Function arguments to satisfy typeclass requirements for
+                  -> [Type]
 satisfyingTCTypes kv tc i ts =
     let
         tcReq = satisfyTCReq tc i ts
-        lookupTCDictsTypes = fmap (map fst) . flip lookupTCDicts tc
     in
-    substKind i . inter kv $ mapMaybe lookupTCDictsTypes tcReq
-
-inter :: KnownValues -> [[Type]] -> [Type]
-inter kv [] = [tyInt kv]
-inter _ xs = foldr1 intersect xs
+    case mapMaybe lookupTCDictsTypes tcReq of
+        [] -> [tyInt kv, tyChar kv]
+        xs -> substKind i $ foldr1 intersect xs
+    where
+        lookupTCDictsTypes (TyApp t1 t2) =
+              fmap (mapMaybe (\t' -> TV.lookup (idName i) =<< specializes t' t2))
+            . fmap (map fst)
+            . flip lookupTCDicts tc
+            =<< (tyConAppName . tyAppCenter $ t1)
+        lookupTCDictsTypes _ = Nothing
 
 substKind :: Id -> [Type] -> [Type]
 substKind (Id _ t) ts = map (\t' -> case t' of 
@@ -175,28 +194,23 @@ tyFunToTyApp :: Type -> Type
 tyFunToTyApp (TyFun t1 (TyFun t2 t3)) = TyApp (TyApp (tyFunToTyApp t1) (tyFunToTyApp t2)) (tyFunToTyApp t3)
 tyFunToTyApp t = modifyChildren tyFunToTyApp t
 
--- |Finds the names of the required typeclasses for a TyVar Id
-satisfyTCReq :: TypeClasses -> Id -> [Type] -> [Name]
-satisfyTCReq tc i =
-    mapMaybe (tyConAppName . tyAppCenter) . filter (isFor i) . filter (isTypeClass tc)
+-- | Finds the names of the required typeclasses for a TyVar Id
+satisfyTCReq :: TypeClasses -> Id -> [Type] -> [Type]
+satisfyTCReq tc (Id n _) = filter isFor . filter (isTypeClass tc)
     where
-      isFor :: Id -> Type -> Bool
-      isFor ii (TyApp _ a) = ii `elem` tyVarIds a
-      isFor _ _ = False
+      isFor :: Type -> Bool
+      isFor (TyVar (Id n' _)) = n == n'
+      isFor (TyApp a1 a2) = isFor a1 || isFor a2
+      isFor _ = False
 
--- Given a list of type arguments and a mapping of TyVar Ids to actual Types
--- Gives the required TC's to pass to any TC arguments
-satisfyingTC :: TypeClasses -> [Type] -> Id -> Type -> [Expr]
-satisfyingTC  tc ts i t =
-    let
-        tcReq = satisfyTCReq tc i ts
-    in
-    map (\n -> case lookupTCDict tc n t of
-                    Just i' -> Var i'
-                    Nothing -> error "No typeclass found.") tcReq
+filterWithKey :: (Name -> Class -> Bool) -> TypeClasses -> TypeClasses
+filterWithKey p = fromMap . M.filterWithKey p . toMap
 
 toMap :: TypeClasses -> M.HashMap Name Class
 toMap = coerce
+
+fromMap :: M.HashMap Name Class -> TypeClasses
+fromMap = coerce
 
 instance ASTContainer TypeClasses Expr where
     containedASTs _ = []
@@ -225,7 +239,7 @@ instance Named TypeClasses where
         coerce $ M.mapKeys (renames hm) $ renames hm m
 
 instance Named Class where
-    names = names . insts
+    names (Class { insts = i, typ_ids = tids, superclasses = sc }) = names i <> names tids <> names sc
     rename old new c = Class { insts = rename old new $ insts c
                              , typ_ids = rename old new $ typ_ids c
                              , superclasses = rename old new $ superclasses c }
