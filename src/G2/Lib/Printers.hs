@@ -1054,20 +1054,6 @@ prettyAxiom :: PrettyGuide -> Name -> Axiom -> T.Text
 prettyAxiom pg n (Axiom { lhs_types = lhs, rhs_type = rhs }) =
     mkNameHaskell pg n <> " " <> T.intercalate " " (map (mkTypeHaskellPG pg) lhs) <> " = " <> mkTypeHaskellPG pg rhs
 
-prettyTypeClasses :: PrettyGuide -> TypeClasses -> T.Text
-prettyTypeClasses pg = T.intercalate "\n" . map (\(n, tc) -> mkNameHaskell pg n <> " = " <> prettyClass pg tc) . HM.toList . toMap
-
-prettyClass :: PrettyGuide -> Class -> T.Text
-prettyClass pg cls =
-    let
-        sc = T.intercalate ", " $ map (\(t, i) -> mkTypeHaskellPG pg t <> " " <> mkIdHaskell pg i) (superclasses cls)
-        ti = T.intercalate " " . map (mkIdHaskell pg) $ typ_ids cls
-        ins = T.intercalate "\n\t\t" $ map (\(t, i) -> mkTypeHaskellPG pg t <> " " <> mkIdHaskell pg i) (insts cls)
-    in
-       "\n\tsuper_classes = " <> sc
-    <> "\n\ttype_ids = " <> ti
-    <> "\n\tinsts = " <> ins
-
 -------------------------------------------------------------------------------
 
 injNewLine :: [String] -> String
