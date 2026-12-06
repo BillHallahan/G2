@@ -10,7 +10,7 @@ import G2.Language.Monad.Support
 
 import qualified Data.HashMap.Lazy as HM
 
-lookupTCDictTC :: FullState s m => Name -> Type -> m (Maybe Id)
+lookupTCDictTC :: FullState s m => Name -> [Type] -> m (Maybe Id)
 lookupTCDictTC n t = do
     tc <- typeClasses
     return $ lookupTCDict tc n t

@@ -245,7 +245,7 @@ instantiateTCDict tc it tyapp@(TyApp _ t) | TyCon n _ <- tyAppCenter tyapp =
     let
         t' = applyTypeMap (TV.fromList $ map (\(Id ni _, ti) -> (ni,ti)) it) t
     in
-    return . Var =<< lookupTCDict tc n t'
+    return . Var =<< lookupTCDict tc n [t']
 instantiateTCDict _ _ _ = Nothing
 
 checkReaches :: TV.TyVarEnv -> ExprEnv -> KnownValues -> Maybe T.Text -> Maybe T.Text -> ExprEnv

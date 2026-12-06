@@ -16,8 +16,9 @@ instance F2 Char Int where
     v2  _  = 104
 
 total :: Int -> Char -> Int
-total x c = v2 x + v2 c
+total x c = totalGen x + totalGen c
 
+{-# NOINLINE totalGen #-}
 totalGen :: F2 a b => a -> b
 totalGen = v2
 
@@ -38,7 +39,7 @@ instance F3 Char Char Int where
     v3  _ _ = 104
 
 total3 :: Int -> Int -> Char -> Char -> Int
-total3 x y c1 c2 = v3 x y + v3 c1 c2
+total3 x y c1 c2 = totalGen3 x y + totalGen3 c1 c2
 
 totalGen3 :: F3 a b c => a -> b -> c
 totalGen3 = v3
