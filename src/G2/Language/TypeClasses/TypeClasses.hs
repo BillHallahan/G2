@@ -178,12 +178,17 @@ satisfyingTCTypes kv tc i ts =
         [] -> [tyInt kv, tyChar kv]
         xs -> substKind i $ foldr1 intersect xs
     where
-        lookupTCDictsTypes (TyApp t1 t2) = do
+        lookupTCDictsTypes tyapp@(TyApp t1 _) = do
             n <- tyConAppName . tyAppCenter $ t1
+            let tyapp_ts = tyAppArgs tyapp
             dicts <- lookupTCDicts n tc
             let dict_ids = map fst dicts
+                
+                -- Look for possible type environments
+                dict_tv_envs = map (\dict_ts -> foldl' (\tv_env (dt, t') -> (\tv -> specializes' tv dt t') =<< tv_env) (Just TV.empty) (zip dict_ts tyapp_ts)) $ dict_ids
  
-            return $ (mapMaybe (\t' -> TV.lookup (idName i) =<< specializes t' t2)) . mapMaybe (listToMaybe . reverse) $ dict_ids
+            -- Look up the value of the type variable in each type environment
+            return $ (mapMaybe (\dte -> TV.lookup (idName i) =<< dte)) $ dict_tv_envs
         lookupTCDictsTypes _ = Nothing
 
 substKind :: Id -> [Type] -> [Type]
