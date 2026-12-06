@@ -75,7 +75,15 @@ nameIdToTypeId tv nm (n, i, _, _) =
     if n == nm then fmap (, i) t else Nothing
 
 affectedType :: Type -> Maybe [Type]
-affectedType t@(TyApp _ _) = Just $ tyAppArgs t
+affectedType t@(TyApp _ _) =
+    let
+        arg_tys = spArgumentTypes . typeOf TV.empty $ tyAppCenter t
+        ars = tyAppArgs t
+
+        isAnon (AnonType _) = True
+        isAnon (NamedType _) = False
+    in
+    Just . map snd . filter (\(at, _) -> isAnon at) $ zip arg_tys ars
 affectedType _ = Nothing
 
 -- | Is there a typeclass with the given `Name`?

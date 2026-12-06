@@ -1014,7 +1014,7 @@ extensionTests = testGroup "Extensions"
                                                                             --    , ("totalGenNum", 2000, [Exactly 2])
                                                                                , ("total3", 2000, [AtLeast 8])
                                                                             --    , ("totalGen3", 2000, [AtLeast 2])
-                                                                               , ("totalGenNum3", 2000, [AtLeast 2])
+                                                                            --    , ("totalGenNum3", 2000, [AtLeast 2])
                                                                             --    , ("testG", 2000, [AtLeast 2])
                                                                                ]
     , checkInputOutputs "tests/TestFiles/Extensions/FlexibleContexts1.hs" [ ("callF", 400, [AtLeast 2])

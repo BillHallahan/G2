@@ -217,7 +217,7 @@ instantitateTypes config tc kv ts =
                                     sat = satisfyingTCTypes kv tc i ts''
                                     pt = pickForTyVar (favor_tys config) sat
                                 in
-                                 (replaceTyVar (idName i) pt ts'', (i, pt))) ts' tv
+                                (replaceTyVar (idName i) pt ts'', (i, pt))) ts' tv
 
         -- Get dictionary arguments
         vi = mapMaybe (instantiateTCDict tc tcSat) ts'
