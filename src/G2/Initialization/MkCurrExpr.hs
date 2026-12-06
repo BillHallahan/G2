@@ -241,11 +241,11 @@ pickForTyVar [] ts  | t:_ <- ts = t
 pickForTyVar _ _ = error "No type found in pickForTyVar"
 
 instantiateTCDict :: TypeClasses -> [(Id, Type)] -> Type -> Maybe Expr
-instantiateTCDict tc it tyapp@(TyApp _ t) | TyCon n _ <- tyAppCenter tyapp =
+instantiateTCDict tc it tyapp | TyCon n _ <- tyAppCenter tyapp =
     let
-        t' = applyTypeMap (TV.fromList $ map (\(Id ni _, ti) -> (ni,ti)) it) t
+        ts = applyTypeMap (TV.fromList $ map (\(Id ni _, ti) -> (ni,ti)) it) $ tyAppArgs tyapp
     in
-    return . Var =<< lookupTCDict tc n [t']
+    return . Var =<< lookupTCDict tc n ts
 instantiateTCDict _ _ _ = Nothing
 
 checkReaches :: TV.TyVarEnv -> ExprEnv -> KnownValues -> Maybe T.Text -> Maybe T.Text -> ExprEnv
