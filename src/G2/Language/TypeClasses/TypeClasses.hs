@@ -75,15 +75,7 @@ nameIdToTypeId tv nm (n, i, _, _) =
     if n == nm then fmap (, i) t else Nothing
 
 affectedType :: Type -> Maybe [Type]
-affectedType t@(TyApp _ _) =
-    let
-        arg_tys = spArgumentTypes . typeOf TV.empty $ tyAppCenter t
-        ars = tyAppArgs t
-
-        isAnon (AnonType _) = True
-        isAnon (NamedType _) = False
-    in
-    Just . map snd . filter (\(at, _) -> isAnon at) $ zip arg_tys ars
+affectedType t@(TyApp _ _) = Just $ tyAppArgs t
 affectedType _ = Nothing
 
 -- | Is there a typeclass with the given `Name`?
@@ -191,7 +183,7 @@ satisfyingTCTypes kv tc i ts =
             dicts <- lookupTCDicts n tc
             let dict_ids = map fst dicts
  
-            return $ (mapMaybe (\t' -> TV.lookup (idName i) =<< specializes t' t2)) . mapMaybe listToMaybe $ dict_ids
+            return $ (mapMaybe (\t' -> TV.lookup (idName i) =<< specializes t' t2)) . mapMaybe (listToMaybe . reverse) $ dict_ids
         lookupTCDictsTypes _ = Nothing
 
 substKind :: Id -> [Type] -> [Type]
