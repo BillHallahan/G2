@@ -9,7 +9,9 @@ module G2.Translation.Interface ( translateBase
                                 , adjustAssume
                                 , adjustAssert
                                 , adjustMkSymbolicPrim
-                                , adjustFunction) where
+                                , adjustFunction
+                                
+                                , ghcTypesModule) where
 
 import Control.Monad.Extra
 import qualified Data.HashMap.Lazy as HM
