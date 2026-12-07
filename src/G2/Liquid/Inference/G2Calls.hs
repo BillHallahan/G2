@@ -1077,7 +1077,7 @@ evalMeasuresCE s bindings tcv is e bound =
                                         Just (TyVar _) -> TyUnknown
                                         Just t -> t
                                         Nothing -> TyUnknown) bound_names
-                lh_dcts = map (\t -> case lookupTCDict (type_classes s) (lhTC tcv) t of
+                lh_dcts = map (\t -> case lookupTCDict (type_classes s) (lhTC tcv) [t] of
                                           Just tc -> Var tc
                                           Nothing -> Prim Undefined TyBottom) bound_tys
             in
