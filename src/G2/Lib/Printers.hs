@@ -1040,7 +1040,7 @@ prettyClass pg cls =
     let
         sc = T.intercalate ", " $ map (\(t, i) -> mkTypeHaskellPG pg t <> " " <> mkIdHaskell pg i) (superclasses cls)
         ti = T.intercalate " " . map (mkIdHaskell pg) $ typ_ids cls
-        ins = T.intercalate "\n\t\t" $ map (\(t, i) -> mkTypeHaskellPG pg t <> " " <> mkIdHaskell pg i) (insts cls)
+        ins = T.intercalate "\n\t\t" $ map (\(ts, i) -> T.intercalate " " (map (mkTypeHaskellPG pg) ts) <> " " <> mkIdHaskell pg i) (insts cls)
     in
        "\n\tsuper_classes = " <> sc
     <> "\n\ttype_ids = " <> ti

@@ -101,7 +101,7 @@ createLHTCFuncs = do
                                 case adt of
                                     Just adt' -> do
                                         let bnvK = mkTyApp $ map (const TYPE) $ bound_ids adt'
-                                        return (mkTyApp $ TyCon n bnvK:(map TyVar $ bound_ids adt'), f)
+                                        return ([mkTyApp $ TyCon n bnvK:(map TyVar $ bound_ids adt')], f)
                                     Nothing -> error $ "No LH Dict name for " ++ show n) lhm
 
     tc <- typeClasses
@@ -171,7 +171,7 @@ createLHTCFuncs' lhm n adt = do
 
     -- We also put the Ord typeclass into the LH TC, if it exists.
     ord <- ordTCM
-    ordDict <- lookupTCDictTC ord (TyCon n TyUnknown)
+    ordDict <- lookupTCDictTC ord [TyCon n TyUnknown]
     ordE <- case ordDict of
                     Just i -> return (Var i)
                     _ -> do

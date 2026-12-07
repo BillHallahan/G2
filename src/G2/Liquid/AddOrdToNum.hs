@@ -16,6 +16,8 @@ import G2.Language
 import G2.Language.Monad
 import G2.Liquid.Types
 
+import Data.Tuple.Extra
+
 -- | Adds an extra field to the Num dict, which contains the Ord
 -- dict for the corresponding type.  Updates all other code accordingly.
 -- Of course, there might be types that have a Num instance, but no Ord
@@ -31,8 +33,8 @@ addOrdToNum = do
         lh_tcd = lookupTCDicts num lh_tc
     case (tcd, lh_tcd) of
         (Just tcd', Just lh_tcd') -> do
-            mapM_ (uncurry (addOrdToNumDictDec lookupE insertE)) tcd'
-            mapM_ (uncurry (addOrdToNumDictDec lookupMeasureM insertMeasureM)) lh_tcd'
+            mapM_ (uncurry (addOrdToNumDictDec lookupE insertE)) $ map (first head) tcd'
+            mapM_ (uncurry (addOrdToNumDictDec lookupMeasureM insertMeasureM)) $ map (first head) lh_tcd'
         _ -> return ()
 
     -- Rewrite case statements
@@ -61,7 +63,7 @@ addOrdToNumDictDec lkup insert t (Id n _) = do
 
     case me of
         Just e -> do
-            ordD <- lookupTCDictTC ord t
+            ordD <- lookupTCDictTC ord [t]
             let ordD' = maybe (Prim Undefined TyBottom) Var ordD
 
             e' <- insertInLamsE (\_ e'' -> return (App e'' ordD')) e

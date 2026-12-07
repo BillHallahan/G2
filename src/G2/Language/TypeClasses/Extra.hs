@@ -8,13 +8,13 @@ import G2.Language.Syntax
 import G2.Language.TypeClasses.TypeClasses
 
 eqTCDict :: KnownValues -> TypeClasses -> Type -> Maybe Id
-eqTCDict kv tc t = lookupTCDict tc (eqTC kv) t
+eqTCDict kv tc t = lookupTCDict tc (eqTC kv) [t]
 
 numTCDict :: KnownValues -> TypeClasses -> Type -> Maybe Id
-numTCDict kv tc t = lookupTCDict tc (numTC kv) t
+numTCDict kv tc t = lookupTCDict tc (numTC kv) [t]
 
 ordTCDict :: KnownValues -> TypeClasses -> Type -> Maybe Id
-ordTCDict kv tc t = lookupTCDict tc (ordTC kv) t
+ordTCDict kv tc t = lookupTCDict tc (ordTC kv) [t]
 
 integralTCDict :: KnownValues -> TypeClasses -> Type -> Maybe Id
-integralTCDict kv tc t = lookupTCDict tc (integralTC kv) t
+integralTCDict kv tc t = lookupTCDict tc (integralTC kv) [t]
