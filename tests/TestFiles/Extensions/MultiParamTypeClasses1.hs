@@ -22,8 +22,11 @@ total x c = totalGen x + totalGen c
 totalGen :: F2 a b => a -> b
 totalGen = v2
 
-totalGenNum :: (F2 a b, Num b) => a -> b
-totalGenNum x = v2 x + v2 x
+totalGenPair :: F2 a b => a -> (a, b)
+totalGenPair x = (x, v2 x)
+
+totalGenNum :: (F2 a b, Num b) => a -> (a, b)
+totalGenNum x = (x, v2 x + v2 x)
 
 class F3 x y z where
     v3 :: x -> y -> z
@@ -45,8 +48,11 @@ total3 x y c1 c2 = totalGen3 x y + totalGen3 c1 c2
 totalGen3 :: F3 a b c => a -> b -> c
 totalGen3 = v3
 
-totalGenNum3 :: (F3 a b c, Num c) => a -> b -> c
-totalGenNum3 x y = v3 x y + v3 x y
+totalGen3Pair :: F3 a b c => a -> b -> (a, b, c)
+totalGen3Pair x y = (x, y, v3 x y)
+
+totalGenNum3 :: (F3 a b c, Num c) => a -> b -> (a, b, c)
+totalGenNum3 x y = (x, y, v3 x y + v3 x y)
 
 class G x y where
     g :: x -> y
@@ -61,5 +67,5 @@ instance G Float Float where
     g x | x > 10 = x + 1
     g _ = 1
 
-testG :: G x y => x -> y
-testG = g
+testG :: G x y => x -> (x, y)
+testG x = (x, g x)
