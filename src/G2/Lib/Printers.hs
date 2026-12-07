@@ -60,6 +60,7 @@ import G2.Language.Typing
 import G2.Language.Stack
 import G2.Language.Syntax
 import G2.Language.Support
+import G2.Translation.Haskell
 import Data.Char
 import Data.List as L
 import qualified Data.Foldable as F
@@ -654,7 +655,7 @@ mkTypeHaskellPG' pg m_tc = go
             , isTypeClass tc t1 = go t1 <> " => " <> go t2
             | otherwise = go t1 <> " -> " <> go t2
         go (TyCon n _) | nameOcc n == "List"
-                                    , nameModule n == Just "GHC.Types" = "[]"
+                                    , nameModule n == ghcTypesModule = "[]"
                                     | nameOcc n == "Unit"
                                     , nameModule n == Just "GHC.Tuple" || nameModule n == Just "GHC.Tuple.Prim" = "()"
                                     | ("Tuple", k_str) <- T.splitAt 5 (nameOcc n)

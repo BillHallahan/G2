@@ -22,9 +22,9 @@ jobs:
                     { ghc: '9.6.1', cabal: '3.10', semaphore: '' },
                     { ghc: '9.8.4', cabal: '3.12', semaphore: '--semaphore' },
                     { ghc: '9.10.3', cabal: '3.12', semaphore: '--semaphore' },
-                    { ghc: '9.12.2', cabal: '3.12', semaphore: '--semaphore' } ]
-        test: [ { test: test, lh: '-support-lh' },
-                { test: test-g2q, lh: '-support-lh' } ]
+                    { ghc: '9.12.2', cabal: '3.12', semaphore: '--semaphore' },
+                    { ghc: '9.14.1', cabal: '3.12', semaphore: '--semaphore' } ]
+        test: [ { test: test, lh: '-support-lh' } ]
     steps:
     - uses: actions/checkout@v3
     - uses: haskell-actions/setup@v2

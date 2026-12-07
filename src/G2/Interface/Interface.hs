@@ -47,14 +47,14 @@ module G2.Interface.Interface ( MkCurrExpr
                               , reportTerminationResults
                               ) where
 
-import GHC hiding (Name, nameModule, Id, Type)
+import GHC (GeneralFlag, runGhcT)
 import GHC.Paths
 
 #if MIN_VERSION_GLASGOW_HASKELL(9,0,2,0)
 import GHC.Driver.Monad
 import GHC.Utils.Exception
 #else
-import GhcMonad (liftGhcT)
+import GhcMonad (GhcMonad, liftGhcT)
 import Exception
 import qualified Control.Monad.Trans.State as ST
 import qualified Control.Monad.Catch as MC

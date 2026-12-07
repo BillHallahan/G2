@@ -33,8 +33,14 @@ module G2.Translation.Haskell
     , mkIdUnsafe
     , mkTyConNameUnsafe
     , mkDataUnsafe
+
+    , ghcTypesModule
     ) where
 
+#if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
+import qualified G2.Language.Expr as G2
+import qualified G2.Language.Typing as G2
+#endif
 import qualified G2.Language.TypeEnv as G2 (AlgDataTy (..))
 import qualified G2.Language.Syntax as G2
 import qualified G2.Language.Families as G2
@@ -75,13 +81,30 @@ mkG2TyCon :: G2.Name
         -> G2.Type
 mkG2TyCon n ts k = mkG2TyApp $ G2.TyCon n k:ts
 
+ghcTypesModule :: Maybe T.Text
+#if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
+ghcTypesModule = Just "GHC.Internal.Types"
+#else
+ghcTypesModule = Just "GHC.Types"
+#endif
+
 equivMods :: HM.HashMap T.Text T.Text
 equivMods = HM.fromList
             [ ("GHC.BaseMonad", "GHC.Base")
+#if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
+            , ("GHC.Classes2", "GHC.Internal.Classes")
+            , ("GHC.Internal.Bignum.Integer", "GHC.Num.Integer")
+            , ("GHC.Internal.Data.NonEmpty", "Data.List.NonEmpty")
+            , ("GHC.Internal.Magic", "GHC.Magic")
+            , ("GHC.Internal.Prim", "GHC.Prim")
+            , ("GHC.Internal.Tuple", "GHC.Tuple")
+            , ("GHC.Types2", "GHC.Internal.Types")
+#else
             , ("GHC.Classes2", "GHC.Classes")
+            , ("GHC.Types2", "GHC.Types")
+#endif
             , ("GHC.Exception.Type", "GHC.Exception")
             , ("GHC.Stack.Types2", "GHC.Stack.Types")
-            , ("GHC.Types2", "GHC.Types")
             , ("GHC.Integer2", "GHC.Integer")
 #if MIN_VERSION_GLASGOW_HASKELL(9,0,2,0)
             , ("GHC.Integer.Type2", "GHC.Num.Integer")
@@ -286,10 +309,32 @@ envModSumModGutsFromFile hsc proj src tr_con =
       parsed_mods <- mapM parseModule msums
       typed_mods <- mapM typecheckModule parsed_mods
       desug_mods <- mapM desugarModule typed_mods
-      return . EnvModSumModGuts env msums $ map coreModule desug_mods
+      let core_mods = map coreModule desug_mods
+#if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
+      final_mods <- SM.liftIO $ mapM (callAddImplicitBinds env) core_mods
+#else
+      let final_mods = core_mods
+#endif
+      return $ EnvModSumModGuts env msums final_mods
+
+#if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
+callAddImplicitBinds :: HscEnv -> ModGuts -> IO ModGuts
+callAddImplicitBinds env mg = do
+    let conf = initCorePrepPgmConfig (hsc_dflags env) []
+        binds = mg_binds mg
+        m_loc = undefined
+        tyCons = mg_tcs mg
+    
+    imp_binds <- addImplicitBinds conf m_loc tyCons $ binds
+    return $ mg { mg_binds = imp_binds }
+#endif
 
 envModSumModGutsImports :: EnvModSumModGuts -> [String]
+#if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
+envModSumModGutsImports (EnvModSumModGuts _ ms _) = concatMap (map (\(_, _, L _ m) -> moduleNameString m) . ms_textual_imps) ms
+#else
 envModSumModGutsImports (EnvModSumModGuts _ ms _) = concatMap (map (\(_, L _ m) -> moduleNameString m) . ms_textual_imps) ms
+#endif
 
 -- | Extract information from GHC into a form that G2 can process.
 mkCgGutsClosure :: CoreProgram -> CgGuts -> ModDetails -> G2.CgGutsClosure
@@ -297,7 +342,7 @@ mkCgGutsClosure binds cgguts md =
   let
       binds_rules = concatMap ruleInfoRules
                   . map ruleInfo
-                  . map idInfo 
+                  . map idInfo
                   . concatMap bindersOf $ binds
   in
   G2.CgGutsClosure
@@ -421,10 +466,38 @@ mkBinds mb (Rec ves) =
 
 {-# INLINE mkBindTuple #-}
 mkBindTuple :: Monad m => Maybe ModBreaks -> Var -> CoreExpr -> G2.NamesT m (G2.Name, G2.Expr)
-mkBindTuple mb var expr = do
-    i <- mkIdLookup var
-    e <- mkExpr mb expr
-    return $ (G2.idName i, e)
+mkBindTuple mb var expr
+-- GHC 9.14 treats unary type classes specially, and does not generate correct
+-- definitions for their selectors until the Core to STG conversion.
+-- This is too late for us, so we need special handling.
+#if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
+    | isUnaryClassId var
+    , Just cls <- isClassOpId_maybe var
+    , UnaryClassTyCon dc <- algTyConRhs (classTyCon cls) = do
+        i <- mkIdLookup var
+        g2_dc <- mkData dc
+        let dc_ret_ty = G2.returnType (G2.dc_type g2_dc)
+            named_tyvars = G2.dc_univ_tyvars g2_dc
+            fun_ty = case G2.anonArgumentTypes (G2.dc_type g2_dc) of
+                            [ft] -> ft
+                            ts -> error $ "mkBindTuple: unexpected UnaryClassTyCon" ++ "\n" ++ show i ++ "\n" ++ show ts
+
+            dc_i = G2.Id (G2.Name "x__G2" Nothing 0 Nothing) dc_ret_ty
+            bindee_i = G2.Id (G2.Name "bindee__G2" Nothing 0 Nothing) dc_ret_ty
+            fun_i = G2.Id (G2.Name "f__G2" Nothing 0 Nothing) fun_ty
+            e = G2.mkLams (zip (repeat G2.TypeL) named_tyvars) 
+              . G2.Lam G2.TermL dc_i
+              $ G2.Case (G2.Var dc_i)
+                     bindee_i
+                     fun_ty
+                     [G2.Alt (G2.DataAlt g2_dc [fun_i]) (G2.Var fun_i)]
+        -- e <- trace ("i = " ++ show (G2.idName i)) mkExpr mb expr
+        return (G2.idName i, e)
+#endif
+    | otherwise = do
+        i <- mkIdLookup var
+        e <- mkExpr mb expr
+        return (G2.idName i, e)
 
 mkExpr :: Monad m => Maybe ModBreaks -> CoreExpr -> G2.NamesT m G2.Expr
 mkExpr _ (Var var) = return . G2.Var =<< mkIdLookup var
@@ -452,7 +525,11 @@ createTickish :: Maybe ModBreaks -> GenTickish i -> Maybe G2.Tickish
 createTickish :: Maybe ModBreaks -> Tickish i -> Maybe G2.Tickish
 #endif
 createTickish (Just mb) (Breakpoint {breakpointId = bid}) =
+#if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
+    case mkSpan $ modBreaks_locs mb A.! bi_tick_index bid of
+#else
     case mkSpan $ modBreaks_locs mb A.! bid of
+#endif
         Just s -> Just $ G2.Breakpoint $ s
         Nothing -> Nothing
 createTickish _ (HpcTick { tickModule = md, tickId = i}) =
@@ -697,6 +774,11 @@ mkTyCon t = do
                   TupleTyCon { data_con = dc } -> do
                     dc' <- mkData dc
                     return . Just $ G2.DataTyCon bv [dc'] ADTSourceCode False
+#if MIN_VERSION_GLASGOW_HASKELL(9,14,0,0)
+                  UnaryClassTyCon { data_con = dc } -> do
+                    dc' <- mkData dc
+                    return . Just $ G2.DataTyCon bv [dc'] ADTSourceCode False
+#endif
                   SumTyCon {} -> error "Unhandled TyCon SumTyCon"
         | otherwise ->
             case isTypeSynonymTyCon t of
