@@ -866,13 +866,19 @@ runG2WithValidate :: ( MonadIO m
                -> Bindings
                -> m ([ExecRes t], GotUnknown, Bindings)
 runG2WithValidate proj src modN entry_f entry_id gflags red hal ord analyze solver simplifier state config bindings =
-    runGhcT (Just libdir) (case (red, hal, ord) of
-        (SomeReducer red', SomeHalter hal', SomeOrderer ord') -> do
-            when (validate config) (loadSession proj src modN gflags)
-            --runG2 red' hal' ord' analyze solver simplifier state bindings
-            let liftGhcT3 f x y z = liftGhcT (f x y z) 
-                analyze' = map liftGhcT3 analyze
-            runExecution (liftReducerGhcT red') (liftHalterGhcT hal') (liftOrdererGhcT ord') (runG2SolvingValidate modN entry_f entry_id config solver simplifier) analyze' state bindings)
+    case (red, hal, ord) of
+        (SomeReducer red', SomeHalter hal', SomeOrderer ord') ->
+            case validate config of
+                True ->
+                    runGhcT (Just libdir) (do
+                        loadSession proj src modN gflags
+                        let liftGhcT3 f x y z = liftGhcT (f x y z) 
+                            analyze' = map liftGhcT3 analyze
+                            solve_call = runG2SolvingValidate modN entry_f entry_id config solver simplifier
+                        runExecution (liftReducerGhcT red') (liftHalterGhcT hal') (liftOrdererGhcT ord') solve_call analyze' state bindings)
+                False -> do
+                        let solve_call = runG2SolvingNoValidate modN entry_f entry_id config solver simplifier
+                        runExecution red' hal' ord' solve_call analyze state bindings
 
 runG2Pre :: ( Named t
             , ASTContainer t Expr
@@ -942,75 +948,66 @@ runG2SolvingValidate :: ( MonadIO m
              -> State t
              -> Bindings
              -> m (Result (ExecRes t, NameGen) () ())
-runG2SolvingValidate modN entry entry_id config solver simplifier s bindings = do
+runG2SolvingValidate = runG2SolvingOutput runValidate
+
+runG2SolvingNoValidate :: ( MonadIO m
+                          , Named t
+                          , ASTContainer t Expr
+                          , Solver solver
+                          , Simplifier simplifier) =>
+                S.HashSet (Maybe T.Text)
+             -> String
+             -> Id
+             -> Config
+             -> solver
+             -> simplifier
+             -> State t
+             -> Bindings
+             -> m (Result (ExecRes t, NameGen) () ())
+runG2SolvingNoValidate = runG2SolvingOutput (\_ _ _ _ er -> return er)
+
+runG2SolvingOutput :: ( MonadIO m
+                      , Named t
+                      , ASTContainer t Expr
+                      , Solver solver
+                      , Simplifier simplifier) =>
+                (String -> S.HashSet (Maybe T.Text) -> String -> Bindings -> ExecRes t -> m (ExecRes t))
+             -> S.HashSet (Maybe T.Text)
+             -> String
+             -> Id
+             -> Config
+             -> solver
+             -> simplifier
+             -> State t
+             -> Bindings
+             -> m (Result (ExecRes t, NameGen) () ())
+runG2SolvingOutput valid_call modN entry entry_id config solver simplifier s bindings = do
     res <- runG2Solving solver simplifier s bindings
     case res of
-        SAT (m, ng) | validate config -> do
+        SAT (m, ng) -> do
                 let m' = if print_encode_float config then toEnclodeFloat m else m
 
-                (res', val_res) <- runValidate (validate_with config) modN entry solver simplifier bindings m' 5
-                let res'' = res' {validate_result = val_res}
+                res' <- valid_call (validate_with config) modN entry bindings m'
 
-                printStateOutput config entry_id bindings (Just val_res) m'
+                printStateOutput config entry_id bindings res'
 
-                return (SAT (res'', ng))
-        SAT (m, _) -> do
-            printStateOutput config entry_id bindings Nothing m
-            return res
+                return (SAT (res', ng))
 
         _ -> return res
 
 runValidate :: ( MonadIO m
                     , GhcMonad m
                     , Named t
-                    , ASTContainer t Expr
-                    , Solver solver
-                    , Simplifier simplifier) =>
+                    , ASTContainer t Expr) =>
                    String
                 -> S.HashSet (Maybe T.Text)
                 -> String
-                -> solver
-                -> simplifier 
                 -> Bindings 
                 -> ExecRes t 
-                -> Int 
-                -> m (ExecRes t, ValidateRes)
-runValidate _ _ _ _ _ _ res 0 = return (res, ValidationTimeout)
-runValidate val_with modN entry solver simplifier bindings 
-        res@ExecRes{final_state = fs} runLimit = do
+                -> m (ExecRes t)
+runValidate val_with modN entry bindings res = do
     validate_res <- validateState val_with modN entry [] [] bindings res 
-    let currModel = model fs
-        eenv = expr_env fs
-        tv = tyvar_env fs
-        origPc = path_conds fs
-    case validate_res of
-        ValidationTimeout -> do
-            let (eenv', pcs) = getNewPathCond (HM.toList currModel) tv eenv
-                newPc = makePathConds pcs origPc
-                fs' = fs {expr_env = eenv', path_conds = newPc}
-            res' <- runG2Solving solver simplifier fs' bindings
-            case res' of
-                SAT (m, !_) -> runValidate val_with modN entry solver simplifier bindings m (runLimit - 1)
-                _ -> return (res, validate_res)
-        _ -> return (res, validate_res)
-    where 
-        getNewPathCond ((n, e):nes) tvenv expEnv = 
-            let ty = typeOf tvenv e
-                (expEnv'', pcExprs') = if TY.isPrimType ty then
-                                            let
-                                                mexpr = mkApp [Prim Neq TyUnknown, Var (Id n ty), e]
-                                                (expEnv', pcExpr) = getNewPathCond nes tvenv expEnv
-                                            in (expEnv', mexpr : pcExpr)
-                                    else
-                                        let expEnv' = E.insert n e expEnv
-                                        in getNewPathCond nes tvenv expEnv' 
-            in (expEnv'', pcExprs')
-        getNewPathCond [] _ expEnv = (expEnv, [])
-
-        makePathConds [] originalPc = originalPc
-        makePathConds (p:pcs) originalPc =
-            let new_pc = L.foldl' (\p1 p2 -> mkApp [Prim Or TyUnknown, p1, p2]) p pcs in 
-            PC.insert (PC.ExtCond new_pc True) originalPc
+    return $ res { validate_result = Just validate_res }
 
 runG2SubstModel :: Named t =>
                       Model
@@ -1036,7 +1033,7 @@ runG2SubstModel m s@(State { expr_env = eenv, type_env = tenv, tyvar_env = tv_en
                      , conc_mutvars = mv
                      , conc_handles = h
                      , violated = ais
-                     , validate_result = Invalid }
+                     , validate_result = Nothing }
 
         sm' = runPostprocessing bindings sm
 
@@ -1047,7 +1044,7 @@ runG2SubstModel m s@(State { expr_env = eenv, type_env = tenv, tyvar_env = tv_en
                        , conc_mutvars = mv
                        , conc_handles = conc_handles sm'
                        , violated = evalPrims eenv tenv tv_env kv tc (violated sm')
-                       , validate_result = Invalid -- when validate runs, it will get updated
+                       , validate_result = Nothing
                        }
     in
     sm''

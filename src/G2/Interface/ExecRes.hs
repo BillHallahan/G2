@@ -24,7 +24,7 @@ data ExecRes t = ExecRes { final_state :: State t -- ^ The final state.
                          , conc_mutvars :: [(Name, MVOrigin, Expr)]
                          , conc_handles :: [(Name, Expr)]
                          , violated :: Maybe FuncCall -- ^ A violated assertion
-                         , validate_result :: ValidateRes
+                         , validate_result :: Maybe ValidateRes
                          } deriving (Show)
 
 data ValidateRes = Valid | Invalid | ValidationSrcError SourceError | ValidationRTError | ValidationTimeout deriving (Show)
