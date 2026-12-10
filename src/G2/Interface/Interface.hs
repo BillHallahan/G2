@@ -94,7 +94,6 @@ import qualified G2.Language.CallGraph as G
 import qualified G2.Language.ExprEnv as E
 import qualified G2.Language.PathConds as PC
 import qualified G2.Language.Stack as Stack
-import qualified G2.Language.Typing as TY
 
 import Control.Monad
 import Control.Monad.IO.Class
