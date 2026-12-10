@@ -345,11 +345,10 @@ validateState comp_func modN entry chAll chAny b in_out = do
 
         return (fst rs_anys)
 
-printStateOutput :: (GhcMonad m) => Config -> Id -> Bindings
-               -> Maybe ValidateRes
+printStateOutput :: MonadIO m => Config -> Id -> Bindings
                -> ExecRes t
                -> m ()
-printStateOutput config entry b mval_res exec_res@(ExecRes { final_state = s }) = do
+printStateOutput config entry b exec_res@(ExecRes { final_state = s, validate_result = mval_res }) = do
     let pg = mkPrettyGuide (exprNames $ conc_args exec_res)
     let (mvp, inp, outp, handles_) = printInputOutput pg entry b exec_res
         sym_gen_out = fmap (printHaskellPG pg s) $ conc_sym_gens exec_res
@@ -364,7 +363,7 @@ printStateOutput config entry b mval_res exec_res@(ExecRes { final_state = s }) 
             let val_res = fromJust mval_res -- know mval_res is Just, can use fromJust
 
             (case val_res of
-                ValidationSrcError vse -> printException vse
+                ValidationSrcError vse -> liftIO $ print vse -- printException vse
                 _ -> return ())
             
             liftIO (case val_res of
