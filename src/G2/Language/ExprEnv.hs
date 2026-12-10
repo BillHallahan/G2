@@ -302,11 +302,7 @@ mapConcOrSym :: (ConcOrSym -> ConcOrSym) -> ExprEnv -> ExprEnv
 mapConcOrSym f = mapConcOrSymWithKey (\_ -> f)
 
 mapConcOrSymWithKey :: (Name -> ConcOrSym -> ConcOrSym) -> ExprEnv -> ExprEnv
-mapConcOrSymWithKey f (ExprEnv env) = ExprEnv $ M.mapWithKey f' env
-    where
-        f' :: Name -> ConcOrSym -> ConcOrSym
-        f' n (Conc e) = f n $ Conc e
-        f' n (Sym i) = f n $ Sym i
+mapConcOrSymWithKey f (ExprEnv env) = ExprEnv $ M.mapWithKey f env
 
 mapM :: Monad m => (Expr -> m Expr) -> ExprEnv -> m ExprEnv
 mapM f eenv = return . ExprEnv =<< Pre.mapM f' (unwrapExprEnv eenv)
