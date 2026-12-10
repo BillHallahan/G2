@@ -150,10 +150,10 @@ inlineInCaseEnv = do
     return eenv'
 
 measureClassDictExpr :: Name -> Type -> LHStateM (Maybe Expr)
-measureClassDictExpr = classDictExpr lookupMeasureM lookupTCDictTC
+measureClassDictExpr = classDictExpr lookupMeasureM (\n t -> lookupTCDictTC n [t])
 
 regTCClassDictExpr :: Name -> Type -> LHStateM (Maybe Expr)
-regTCClassDictExpr = classDictExpr lookupE lookupTCDictTC
+regTCClassDictExpr = classDictExpr lookupE (\n t -> lookupTCDictTC n [t])
 
 classDictExpr :: (Name -> LHStateM (Maybe Expr))
               -> (Name -> Type -> LHStateM (Maybe Id))

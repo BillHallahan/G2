@@ -188,7 +188,7 @@ evalCasePaths seen_funcs lhs_e rhs_e
                 return (p:p', tbl'')
 
 evalDataConPaths :: Expr -> Expr -> State t -> ReachabilityTable -> IO (Int, ReachabilityTable)
-evalDataConPaths lhs_e rhs_e s@(State {expr_env = eenv}) table
+evalDataConPaths lhs_e rhs_e (State {expr_env = eenv}) table
         -- Data Constructor
         | Data (DataCon n1 _ _ _) : _ <- unApp lhs_e
         , Data (DataCon n2 _ _ _) : _ <- unApp rhs_e = do if n1 == n2 then return (1, table) else return (0, table)
@@ -262,7 +262,7 @@ nrpcThreshold = 1
 -- checks if path has changed for the given non-reduced path constraint. 
 -- If it is not greater than the threshold, then the state is updated to evaluate the non-reduced path constraint.
 getUpdatedStateIfPathsChanged :: Solver solver => HS.HashSet Name -> NRPC -> State t -> Bindings -> solver -> IO (State t)
-getUpdatedStateIfPathsChanged _ np s@State{expr_env = eenv} b solver = do
+getUpdatedStateIfPathsChanged _ np s b solver = do
     let nrpc_r = nrpc_rhs np
         nrpc_l = nrpc_lhs np
         reach_tbl = reach_table s

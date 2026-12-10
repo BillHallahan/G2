@@ -17,6 +17,7 @@ import G2.Interface
 import G2.Language as G2
 import qualified G2.Language.PathConds as PC
 import qualified G2.Language.Typing as Ty
+import G2.Lib.Printers
 import G2.Solver
 import G2.Translation.Cabal.Cabal
 import G2.Translation.Haskell
@@ -29,6 +30,7 @@ import G2.QuasiQuotes.Parser
 
 import qualified Control.Concurrent.Lock as Lock
 import Control.Monad.IO.Class
+import qualified Control.Monad.State as SM
 
 import Data.Data
 import qualified Data.HashSet as HS
@@ -231,11 +233,13 @@ runExecutionQ s b config = do
     
     SomeSolver solver <- initSolverInfinite config
     let simplifier = IdSimplifier
-    case qqRedHaltOrd config solver simplifier of
+        red_state = initReducerState undefined (mkPrettyGuide ())
+    red_halt_ord <- qqRedHaltOrd config solver simplifier
+    case red_halt_ord of
         (SomeReducer red, SomeHalter hal, SomeOrderer ord) -> do
             let (s'', b'') = runG2Pre emptyMemConfig s' b'
                 hal' = hal <~> zeroHalter 2000 <~> lemmingsHalter
-            (xs, b''') <- runExecutionToProcessed red hal' ord (\s_ b_ -> return $ SAT (s_, name_gen b_)) noAnalysis s'' b''
+            (xs, b''') <- SM.evalStateT (runExecutionToProcessed red hal' ord (\s_ b_ -> return $ SAT (s_, name_gen b_)) noAnalysis s'' b'') red_state
 
             case xs of
                 Processed { accepted = acc, discarded = [] } -> do
@@ -268,12 +272,16 @@ moduleName = "THTemp"
 functionName :: String
 functionName = "g2Expr"
 
-qqRedHaltOrd :: (MonadIO m, Solver solver, Simplifier simplifier) => Config -> solver -> simplifier -> (SomeReducer m (), SomeHalter m r (), SomeOrderer m r ())
-qqRedHaltOrd config solver simplifier =
-    ( nonRedPCRed :== Finished --> stdRed config HS.empty retReplaceSymbFuncVar solver simplifier
-    , SomeHalter
-        (acceptIfViolatedHalter)
-    , SomeOrderer nextOrderer)
+qqRedHaltOrd :: (MonadIO m, SM.MonadState (ReducerState ()) m, Solver solver, Simplifier simplifier) => Config -> solver -> simplifier -> IO (SomeReducer m (), SomeHalter m r (), SomeOrderer m r ())
+qqRedHaltOrd config solver simplifier = do
+    m_logger <- fmap SomeReducer <$> getLimLogger config defPrettyTrack
+    let red = nonRedPCRed :== Finished --> stdRed config HS.empty retReplaceSymbFuncVar solver simplifier
+        red' = case m_logger of
+                Just logger -> logger .~> red
+                Nothing -> red
+    return ( red'
+           , SomeHalter acceptIfViolatedHalter
+           , SomeOrderer nextOrderer)
 
 addAssume :: State t -> Bindings -> (State t, Bindings)
 addAssume s@(State { curr_expr = CurrExpr er e, tyvar_env = tvnv}) b@(Bindings { name_gen = ng }) =
@@ -438,11 +446,13 @@ executeAndSolveStates' b s = do
     config <- qqConfig
     SomeSolver solver <- initSolverInfinite config
     let simplifier = IdSimplifier
-    case qqRedHaltOrd config solver simplifier of
+        red_state = initReducerState undefined (mkPrettyGuide ())
+    red_halt_ord <- qqRedHaltOrd config solver simplifier
+    case red_halt_ord of
         (SomeReducer red, SomeHalter hal, _) -> do
             let hal' = hal <~> errorHalter <~> varLookupLimitHalter 3 <~> maxOutputsHalter (Just 1)
                 ord = incrAfterN 2000 (maxAdtHeightOrderer 0) <-> bucketSizeOrderer 6
-            (res, _, _) <- runG2Post red hal' ord solver simplifier s b
+            (res, _, _) <- SM.evalStateT (runG2Post red hal' ord solver simplifier s b) red_state
 
             case res of
                 exec_res:_ -> return $ Just exec_res

@@ -651,7 +651,7 @@ mapAnnotsExpr f = do
 lookupRenamedTCDict :: L.Name -> L.Type -> LHStateM (Maybe L.Id)
 lookupRenamedTCDict n t = do
     tc <- lhRenamedTCM
-    return $ lookupTCDict tc n t
+    return $ lookupTCDict tc n [t]
 
 insertTyVarBags :: L.Name -> [L.Id] -> LHStateM ()
 insertTyVarBags n is = do

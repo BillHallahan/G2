@@ -1009,6 +1009,14 @@ extensionTests = testGroup "Extensions"
                                                                          
                                                                          , ("consArrow", 400, [AtLeast 1]) ]
     , checkInputOutputs "tests/TestFiles/Extensions/ViewPatterns1.hs" [ ("shapeToNumSides", 4000, [Exactly 4]) ]
+    , checkInputOutputs "tests/TestFiles/Extensions/MultiParamTypeClasses1.hs" [ ("total", 2000, [Exactly 8])
+                                                                               , ("totalGenPair", 2000, [AtLeast 2])
+                                                                               , ("totalGenNum", 2000, [AtLeast 2])
+                                                                               , ("total3", 2000, [AtLeast 8])
+                                                                               , ("totalGen3Pair", 2000, [AtLeast 2])
+                                                                               , ("totalGenNum3", 2000, [AtLeast 2])
+                                                                               , ("testG", 2000, [AtLeast 2])
+                                                                               ]
     , checkInputOutputs "tests/TestFiles/Extensions/FlexibleContexts1.hs" [ ("callF", 400, [AtLeast 2])
                                                                           , ("callF2", 400, [AtLeast 2])
                                                                           , ("callF3", 400, [AtLeast 2])
@@ -1073,7 +1081,11 @@ baseTests = testGroup "Base"
                                                       , ("callMaybe", 1000, [AtLeast 3]) ]
     , checkInputOutputs "tests/BaseTests/Monoid.hs" [ ("endo1", 1000, [Exactly 2])
                                                     , ("sum1", 1000, [Exactly 2]) ]
-    , checkInputOutputs "tests/BaseTests/NonEmpty.hs" [ ("callMap", 1000, [AtLeast 6]) ]
+    , checkInputOutputs "tests/BaseTests/NonEmpty.hs" [ ("callMap", 1000, [AtLeast 6])
+                                                      , ("nonemptySemigroup", 1000, [AtLeast 6])
+                                                      , ("nonemptyFunctor", 1000, [AtLeast 6])
+                                                      , ("nonemptyApp", 5000, [AtLeast 6])
+                                                      , ("nonemptyMonad", 1000, [AtLeast 6]) ]
     , checkInputOutputs "tests/BaseTests/ListTests.hs" [ ("test", 1000, [AtLeast 1])
                                                        , ("maxMap", 1000, [AtLeast 4])
                                                        , ("minTest", 1000, [AtLeast 2])
