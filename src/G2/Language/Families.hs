@@ -1,4 +1,4 @@
-{-# LANGUAGE DeriveGeneric, DeriveDataTypeable, FlexibleContexts, MultiParamTypeClasses #-}
+{-# LANGUAGE DeriveGeneric, DeriveDataTypeable, FlexibleContexts, MultiParamTypeClasses, TupleSections #-}
 
 module G2.Language.Families ( Families
                             , Family (..)
@@ -15,7 +15,6 @@ import qualified G2.Language.TyVarEnv as TV
 import GHC.Generics (Generic)
 import Control.Monad
 import Data.Data (Data)
-import Data.Foldable
 import Data.Hashable
 import qualified Data.HashMap.Lazy as HM
 import Data.Maybe
@@ -56,7 +55,7 @@ reduceTypeFunction :: Families -> TV.TyVarEnv -> Type -> Maybe Type
 reduceTypeFunction fams tv_env t
     | TyCon n _:ts <- unTyApp t
     , Just (Family { axioms = axs }) <- HM.lookup n fams
-    , Just ax <- find (isJust . axiomMatches tv_env ts) axs = Just (rhs_type ax)
+    , (ax, tvnv):_ <- mapMaybe (\ax -> (ax,) <$> axiomMatches tv_env ts ax) axs = Just (tyVarSubst tvnv $ rhs_type ax)
     | otherwise = Nothing
 
 axiomMatches :: TV.TyVarEnv -> [Type] -> Axiom -> Maybe TV.TyVarEnv

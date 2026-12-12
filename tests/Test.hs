@@ -1059,7 +1059,7 @@ extensionTests = testGroup "Extensions"
                                                                               , ("age1", 400, [Exactly 1])
                                                                               -- , ("age2", 400, [Exactly 1])
                                                                               , ("app", 400, [AtLeast 5])
-                                                                              -- , ("vecIntersperse", 400, [AtLeast 5])
+                                                                              , ("vecIntersperse", 400, [AtLeast 5])
                                                                               , ("vecTake", 400, [AtLeast 5])
                                                                               ]
     , checkInputOutputsInstType "tests/TestFiles/Extensions/DataFamilies1.hs" [ ("f1", 400, [Exactly 1])
