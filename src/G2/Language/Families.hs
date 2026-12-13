@@ -15,6 +15,7 @@ import qualified G2.Language.TyVarEnv as TV
 import GHC.Generics (Generic)
 import Control.Monad
 import Data.Data (Data)
+import qualified Data.Foldable as F
 import Data.Hashable
 import qualified Data.HashMap.Lazy as HM
 import Data.Maybe
@@ -35,7 +36,7 @@ data Axiom = Axiom { lhs_types :: [Type] -- ^ Type arguments to match on
 instance Hashable Axiom
 
 mkFamilies :: [(Name, Axiom)] -> Families
-mkFamilies = foldl' addAxiom HM.empty
+mkFamilies = F.foldl' addAxiom HM.empty
     where
         addAxiom fams (n, ax) =
             HM.alter (Just . maybe (Family [ax]) (ins ax)) n fams
