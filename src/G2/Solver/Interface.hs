@@ -78,7 +78,8 @@ subModel s@(State { expr_env = eenv
                   , handles = hs
                   , mutvar_env = mve
                   , reached_fc_ticks = r_fc
-                  , tyvar_env = tvnv }) 
+                  , tyvar_env = tvnv
+                  , families = fams }) 
           (Bindings {input_names = inputNames }) = 
     let
         ais' = fmap (subVarFuncCall tvnv True m eenv tc) ais
@@ -101,7 +102,7 @@ subModel s@(State { expr_env = eenv
         
         sv = subVar tvnv False m eenv tc sub
     in
-    stripAllTicks . elimAssume $ untilEq (tyVarSubst tvnv . simplifyLams . pushCaseAppArgIn) sv
+    stripAllTicks . elimAssume . modifyASTs (fullyReduceTypeFunctions fams tvnv) $ untilEq (tyVarSubst tvnv . simplifyLams . pushCaseAppArgIn) sv
     where
         toVars n = case E.lookup n eenv of
                                 Just e@(Lam _ _ _) -> Just . Var $ Id n (typeOf tvnv e)
