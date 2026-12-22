@@ -50,11 +50,12 @@ runWithArgs as = do
   let (unspecified_output, spec_output) = L.partition (\ExecRes { final_state = s } -> getExpr s == Prim UnspecifiedOutput TyBottom) in_out
   
   let notValidated = filter (\ExecRes{validate_result = val_res} -> case val_res of
-                                                                    Invalid -> True
-                                                                    ValidationSrcError _ -> True
-                                                                    ValidationRTError -> True
+                                                                    Just Invalid -> True
+                                                                    Just (ValidationSrcError _) -> True
+                                                                    Just ValidationRTError -> True
+                                                                    Nothing -> True
                                                                     _ -> False ) in_out
-  let timeouts = filter (\ExecRes{validate_result = val_res} -> case val_res of ValidationTimeout -> True; _ -> False) in_out
+  let timeouts = filter (\ExecRes{validate_result = val_res} -> case val_res of Just ValidationTimeout -> True; _ -> False) in_out
 
   when (validate config') $ do
     if null notValidated then putStrLn "Validated" else putStrLn "There was an error during validation."
@@ -68,7 +69,7 @@ runWithArgs as = do
 
   when (measure_coverage config') $ do
     runHPC src (measure_coverage_with config') (T.unpack $ fromJust mb_modname) entry 
-        (filter (\ExecRes{validate_result = val_res} -> case val_res of Valid -> True; _ -> False) in_out)
+        (filter (\ExecRes{validate_result = val_res} -> case val_res of Just Valid -> True; _ -> False) in_out)
     case in_out of
         _:_ -> do
           let reachable = reachesHPC all_mods (expr_env init_state) (Var entry_f)
