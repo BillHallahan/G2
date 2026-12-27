@@ -1,5 +1,5 @@
 {-# LANGUAGE BangPatterns, CPP, DeriveDataTypeable, DeriveGeneric,
-             FlexibleContexts, LambdaCase, MagicHash, OverloadedStrings,
+             FlexibleContexts, LambdaCase, MagicHash, MultiParamTypeClasses, OverloadedStrings,
              ScopedTypeVariables, TypeApplications, TupleSections #-}
 
 module G2.Plugin (SymEx (..)
@@ -9,6 +9,9 @@ module G2.Plugin (SymEx (..)
                  , assume
                  , G2.Plugin.assert
                  , (==>)
+
+                -- Symbolic
+                , Symbolic (..)
 
                 -- Standard Sequence
                  , smtEq
@@ -610,6 +613,12 @@ callPrimIgnoringEq nm n =
     case HM.lookup (n, Just "GHC.Prim") nm of
         Just prim_n -> L.Lam TypeL ty_i . L.Lam TermL eq_i $ L.App (L.Var (Id prim_n TyUnknown)) (L.Var ty_i)
         Nothing -> error "callPrim: primitive not found"
+
+------------------------------------------------------------------------------
+-- Symbolic Type class
+------------------------------------------------------------------------------
+class Symbolic base sym where
+    toSymbolic :: base -> sym
 
 ------------------------------------------------------------------------------
 -- Functions for use in plugins
