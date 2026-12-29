@@ -662,6 +662,7 @@ evalCase s@(State { expr_env = eenv
                         ==> length alt_res >= length dalts + length lalts + length defs)
       assert (tyConName (tyAppCenter $ typeOf tvnv mexpr) /= Just (KV.tyMutVar kv)
                         ==> length alt_res <= length dalts + length lalts + length defs)
+      assert (not . null $ alt_res)
       (RuleEvalCaseSym, SplitStatePieces s alt_res, ng'')
 
   -- Case evaluation also uses the stack in graph reduction based evaluation
