@@ -169,6 +169,12 @@ tests = testGroup "All Tests"
                                 , "prop_49"
                                 , "prop_52" ]
                                 [ "myRev_propBad" ]
+        , checkG2PackageEquiv "tests/G2Plugin/Symbolic"
+                                [ ("abcToInt", "abcToIntSMT") ]
+                                [ ("abcToIntBad", "abcToIntBadSMT") ]
+                                []
+                                []
+                                []
         , checkNebulaPackage "tests/RewriteVerify/PluginTests/Simple" ["add_assoc", "fg", "fg_toint"] ["f_one"]]
 
 -------------------------------------------------------------------------------
