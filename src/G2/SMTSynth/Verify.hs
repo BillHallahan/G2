@@ -110,7 +110,7 @@ checkEquivInputOutput check_output func_config equiv_annots init_state bindings 
             smt_entry_ty = typeOf tv_env smt_entry_e
 
             real_var = Var entry_id
-            smt_var = Var (Id entry_smt_name real_entry_ty)
+            smt_var = Var (Id entry_smt_name smt_entry_ty)
 
             equiv_names = setupEquivNames init_state
 
@@ -134,13 +134,19 @@ checkEquivInputOutput check_output func_config equiv_annots init_state bindings 
             sym_all_in_vars = fixed_inputs bindings ++ in_sym_vars
             call_real = mkApp (real_var:real_all_in_vars)
             call_smt = mkApp (smt_var:sym_all_in_vars)
+
+            call_real_t = typeOf tv_env call_real
+            call_smt_t = typeOf tv_env call_smt
+
+            call_real_wrapped = addToSymbolicCalls equiv_names tc call_real_t call_smt_t call_real
+
             eq = fromMaybe (error $ "checkEquiv: could not generate Eq typeclass" ++ "\n" ++ show (typeOf tv_env call_real) ++ "\n" ++ show call_real)
-               $ typeClassInst (type_classes init_state) HM.empty (KV.eqTC kv) (typeOf tv_env call_real)
+               $ typeClassInst (type_classes init_state) HM.empty (KV.eqTC kv) call_smt_t
 
             comp_expr = mkApp [ Var (Id comp_name $ typeOf tv_env comp_e)
                               , Type TyUnknown
                               , eq
-                              , call_real
+                              , call_real_wrapped
                               , call_smt]
             comp_state = init_state { expr_env = eenv'''
                                     , curr_expr = CurrExpr Evaluate comp_expr

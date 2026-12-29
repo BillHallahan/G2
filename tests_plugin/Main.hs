@@ -170,8 +170,10 @@ tests = testGroup "All Tests"
                                 , "prop_52" ]
                                 [ "myRev_propBad" ]
         , checkG2PackageEquiv "tests/G2Plugin/Symbolic"
-                                [ ("abcToInt", "abcToIntSMT") ]
-                                [ ("abcToIntBad", "abcToIntBadSMT") ]
+                                [ ("abcToInt", "abcToIntSMT")
+                                , ("intToABC", "intToABCSMT") ]
+                                [ ("abcToIntBad", "abcToIntBadSMT")
+                                , ("intToABCBad", "intToABCBadSMT") ]
                                 []
                                 []
                                 []
