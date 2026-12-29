@@ -1,4 +1,4 @@
-{-# LANGUAGE BangPatterns, CPP, DeriveDataTypeable, DeriveGeneric,
+{-# LANGUAGE BangPatterns, CPP, DefaultSignatures, DeriveDataTypeable, DeriveGeneric,
              FlexibleContexts, LambdaCase, MagicHash, MultiParamTypeClasses, OverloadedStrings,
              ScopedTypeVariables, TypeApplications, TupleSections #-}
 
@@ -205,12 +205,15 @@ g2PluginPass' cmd_lne config env modguts = do
         -- comp is a function defined in this module used for checking equivalence,
         -- we add it to rel_names here to make sure it is loaded
         (comp_name, comp_nm) = addName "comp" (Just "G2.Plugin") new_nm
-        (map_name, map_nm) = addName "pMap" (Just "G2.Plugin") comp_nm
+        (to_symb_name, to_symb_nm) = addName "toSymbolic" (Just "G2.Plugin") comp_nm
+        (from_symb_name, from_symb_nm) = addName "fromSymbolic" (Just "G2.Plugin") to_symb_nm
+        (map_name, map_nm) = addName "pMap" (Just "G2.Plugin") from_symb_nm
         (fold_name, fold_nm) = addName "pFoldLeft" (Just "G2.Plugin") map_nm
         (zip_name, zip_nm) = addName "pZip" (Just "G2.Plugin") fold_nm
 
     (imports_nm, import_tnm, injected_exg2) <- setUpImports (g2_config config) cmd_lne zip_nm new_tm env ex_g2 prev_explored
-                                                            (comp_name Seq.:<| map_name Seq.:<| fold_name Seq.:<| zip_name Seq.:<| rel_names)
+                                                            (comp_name Seq.:<| to_symb_name Seq.:<| from_symb_name
+                                                             Seq.:<| map_name Seq.:<| fold_name Seq.:<| zip_name Seq.:<| rel_names)
     let !simp_state = initSimpleState injected_exg2 imports_nm import_tnm
 
     let mod_name = unpackFS . moduleNameFS . moduleName $ mg_module modguts
@@ -619,6 +622,10 @@ callPrimIgnoringEq nm n =
 ------------------------------------------------------------------------------
 class Symbolic base sym where
     toSymbolic :: base -> sym
+    fromSymbolic :: sym -> base
+
+    default fromSymbolic :: Eq sym => sym -> base
+    fromSymbolic x = let !y = pSymGen# @base in assume (x == toSymbolic y) y
 
 ------------------------------------------------------------------------------
 -- Functions for use in plugins
